@@ -1,0 +1,302 @@
+export function virtualViewport(width, height) {
+  if (window.__claude4arcViewport) return window.__claude4arcViewport.size;
+  if (innerWidth > 1 && innerHeight > 1) return null;
+  const size = { width, height };
+  const root = document.documentElement;
+  const pin = () => {
+    root.style.setProperty("width", `${width}px`, "important");
+    root.style.setProperty("min-height", `${height}px`, "important");
+  };
+  pin();
+  new MutationObserver(() => {
+    if (root.style.getPropertyValue("width") !== `${width}px`) pin();
+  }).observe(root, { attributes: true, attributeFilter: ["style"] });
+
+  const define = (target, name, get) => {
+    try {
+      Object.defineProperty(target, name, { get, configurable: true });
+    } catch {}
+  };
+  define(window, "innerWidth", () => width);
+  define(window, "innerHeight", () => height);
+  define(window, "outerWidth", () => width);
+  define(window, "outerHeight", () => height);
+  const clientWidth = Object.getOwnPropertyDescriptor(Element.prototype, "clientWidth");
+  const clientHeight = Object.getOwnPropertyDescriptor(Element.prototype, "clientHeight");
+  define(Element.prototype, "clientWidth", function () {
+    return this === document.documentElement ? width : clientWidth.get.call(this);
+  });
+  define(Element.prototype, "clientHeight", function () {
+    return this === document.documentElement ? height : clientHeight.get.call(this);
+  });
+  if (window.visualViewport) {
+    define(window.visualViewport, "width", () => width);
+    define(window.visualViewport, "height", () => height);
+  }
+
+  const stackOf = (element) => {
+    let z = 0;
+    let fixed = false;
+    for (let node = element; node && node.nodeType === 1; node = node.parentElement ?? node.getRootNode?.().host) {
+      const style = getComputedStyle(node);
+      if (style.position === "fixed" || style.position === "sticky") fixed = true;
+      if (style.position !== "static" && style.zIndex !== "auto") z = Math.max(z, Number(style.zIndex) || 0);
+    }
+    return z * 2 + (fixed ? 1 : 0);
+  };
+
+  const visible = (element) => {
+    const style = getComputedStyle(element);
+    return style.visibility !== "hidden" && style.pointerEvents !== "none" && style.display !== "contents" && Number(style.opacity) > 0;
+  };
+
+  const manual = (scope, x, y) => {
+    if (x < 0 || y < 0 || x >= width || y >= height) return [];
+    const found = [];
+    let order = 0;
+    const visit = (parent) => {
+      for (const element of parent.children) {
+        order++;
+        const box = element.getBoundingClientRect();
+        const inside = box.width > 0 && box.height > 0 && x >= box.left && x < box.right && y >= box.top && y < box.bottom;
+        if (inside && visible(element)) found.push({ element, order, depth: found.length });
+        if (element.shadowRoot && inside) visit(element.shadowRoot);
+        visit(element);
+      }
+    };
+    visit(scope);
+    for (const entry of found) entry.stack = stackOf(entry.element);
+    found.sort((a, b) => b.stack - a.stack || b.order - a.order);
+    return found.map((entry) => entry.element);
+  };
+
+  for (const proto of [Document.prototype, ShadowRoot.prototype]) {
+    const single = proto.elementFromPoint;
+    const many = proto.elementsFromPoint;
+    proto.elementFromPoint = function elementFromPoint(x, y) {
+      return single.call(this, x, y) ?? manual(this, x, y)[0] ?? null;
+    };
+    proto.elementsFromPoint = function elementsFromPoint(x, y) {
+      const native = many.call(this, x, y);
+      return native.length ? native : manual(this, x, y);
+    };
+  }
+
+  const nativeFrame = window.requestAnimationFrame.bind(window);
+  const nativeCancel = window.cancelAnimationFrame.bind(window);
+  const frames = new Map();
+  let nextFrame = 1;
+  window.requestAnimationFrame = function requestAnimationFrame(callback) {
+    const id = nextFrame++;
+    const fire = () => {
+      const entry = frames.get(id);
+      if (!entry) return;
+      frames.delete(id);
+      nativeCancel(entry.frame);
+      clearTimeout(entry.timer);
+      callback(performance.now());
+    };
+    frames.set(id, { frame: nativeFrame(fire), timer: setTimeout(fire, 16) });
+    return id;
+  };
+  window.cancelAnimationFrame = function cancelAnimationFrame(id) {
+    const entry = frames.get(id);
+    if (!entry) return;
+    frames.delete(id);
+    nativeCancel(entry.frame);
+    clearTimeout(entry.timer);
+  };
+
+  const observers = new Set();
+  let checking = null;
+  const margins = (text, box) => {
+    const parts = String(text || "0px").trim().split(/\s+/);
+    const [top, right = top, bottom = top, left = right] = parts;
+    const value = (part, length) => (part.endsWith("%") ? (parseFloat(part) / 100) * length : parseFloat(part) || 0);
+    return { top: value(top, box.height), right: value(right, box.width), bottom: value(bottom, box.height), left: value(left, box.width) };
+  };
+  const check = () => {
+    checking = null;
+    const time = performance.now();
+    for (const observer of observers) {
+      const entries = [];
+      const base = observer.root ? observer.root.getBoundingClientRect() : new DOMRectReadOnly(0, 0, width, height);
+      const grow = margins(observer.rootMargin, base);
+      const bounds = new DOMRectReadOnly(base.left - grow.left, base.top - grow.top, base.width + grow.left + grow.right, base.height + grow.top + grow.bottom);
+      for (const [target, previous] of observer.targets) {
+        const box = target.getBoundingClientRect();
+        const left = Math.max(box.left, bounds.left);
+        const top = Math.max(box.top, bounds.top);
+        const right = Math.min(box.right, bounds.right);
+        const bottom = Math.min(box.bottom, bounds.bottom);
+        const meets = target.isConnected && right >= left && bottom >= top && (box.width > 0 || box.height > 0 || (box.left >= bounds.left && box.top >= bounds.top));
+        const area = box.width * box.height;
+        const ratio = meets ? (area > 0 ? ((right - left) * (bottom - top)) / area : 1) : 0;
+        const level = observer.thresholds.filter((threshold) => (threshold === 0 ? meets : ratio >= threshold)).length;
+        const state = `${meets}:${level}`;
+        if (state === previous) continue;
+        observer.targets.set(target, state);
+        entries.push({
+          target,
+          time,
+          rootBounds: bounds,
+          boundingClientRect: box,
+          intersectionRect: meets ? new DOMRectReadOnly(left, top, right - left, bottom - top) : new DOMRectReadOnly(0, 0, 0, 0),
+          intersectionRatio: ratio,
+          isIntersecting: meets,
+        });
+      }
+      if (entries.length) {
+        try {
+          observer.callback.call(observer, entries, observer);
+        } catch (error) {
+          setTimeout(() => {
+            throw error;
+          });
+        }
+      }
+    }
+  };
+  const soon = () => {
+    checking ??= setTimeout(check, 0);
+  };
+  class IntersectionObserver {
+    constructor(callback, options = {}) {
+      this.callback = callback;
+      this.root = options.root ?? null;
+      this.rootMargin = options.rootMargin ?? "0px";
+      const threshold = options.threshold ?? 0;
+      this.thresholds = (Array.isArray(threshold) ? threshold : [threshold]).slice().sort((a, b) => a - b);
+      this.targets = new Map();
+    }
+    observe(target) {
+      if (!this.targets.has(target)) this.targets.set(target, null);
+      observers.add(this);
+      soon();
+    }
+    unobserve(target) {
+      this.targets.delete(target);
+      if (!this.targets.size) observers.delete(this);
+    }
+    disconnect() {
+      this.targets.clear();
+      observers.delete(this);
+    }
+    takeRecords() {
+      return [];
+    }
+  }
+  window.IntersectionObserver = IntersectionObserver;
+  addEventListener("scroll", soon, { capture: true, passive: true });
+  addEventListener("resize", soon);
+  setInterval(() => {
+    if (observers.size) check();
+  }, 250);
+
+  for (const image of document.querySelectorAll("img[loading=lazy], iframe[loading=lazy]")) image.loading = "eager";
+
+  const probe = document.createElement("iframe");
+  probe.setAttribute("aria-hidden", "true");
+  probe.setAttribute("data-claude4arc-probe", "");
+  probe.tabIndex = -1;
+  probe.style.cssText = `position:fixed!important;left:-${width + 100}px!important;top:0!important;width:${width}px!important;height:${height}px!important;border:0!important;visibility:hidden!important;pointer-events:none!important`;
+  (document.body ?? root).appendChild(probe);
+  const probeView = () => probe.contentWindow;
+  const verdicts = new Map();
+  const matches = (query) => {
+    if (!verdicts.has(query)) {
+      let result = null;
+      try {
+        result = probeView()?.matchMedia(query).matches ?? null;
+      } catch {}
+      if (result !== null) verdicts.set(query, result);
+      return result;
+    }
+    return verdicts.get(query);
+  };
+
+  const nativeMatchMedia = window.matchMedia.bind(window);
+  window.matchMedia = function matchMedia(query) {
+    const list = nativeMatchMedia(query);
+    const verdict = /(width|height|aspect-ratio|orientation)/i.test(query) ? matches(query) : null;
+    if (verdict === null) return list;
+    define(list, "matches", () => verdict);
+    return list;
+  };
+
+  const units = /(-?\d*\.?\d+)(dvh|svh|lvh|vh|dvw|svw|lvw|vw|vmin|vmax)\b/g;
+  const toPixels = (value) =>
+    value.replace(units, (whole, amount, unit) => {
+      const base = unit.endsWith("h") ? height : unit.endsWith("w") ? width : unit === "vmin" ? Math.min(width, height) : Math.max(width, height);
+      return `${(Number(amount) * base) / 100}px`;
+    });
+
+  const done = new WeakSet();
+  const rewrite = (rules) => {
+    for (const rule of rules) {
+      if (typeof CSSMediaRule === "function" && rule instanceof CSSMediaRule) {
+        const query = rule.media.mediaText;
+        if (/(width|height|aspect-ratio|orientation)/i.test(query) && !/^(all|not all)$/.test(query)) {
+          const verdict = matches(query);
+          if (verdict !== null) rule.media.mediaText = verdict ? "all" : "not all";
+        }
+      }
+      if (rule.style) {
+        for (let index = 0; index < rule.style.length; index++) {
+          const name = rule.style[index];
+          const value = rule.style.getPropertyValue(name);
+          if (units.test(value)) {
+            units.lastIndex = 0;
+            rule.style.setProperty(name, toPixels(value), rule.style.getPropertyPriority(name));
+          }
+          units.lastIndex = 0;
+        }
+      }
+      if (rule.cssRules) rewrite(rule.cssRules);
+      if (rule.styleSheet) fixSheet(rule.styleSheet);
+    }
+  };
+
+  const fixSheet = (sheet) => {
+    if (!sheet || done.has(sheet)) return;
+    let rules;
+    try {
+      rules = sheet.cssRules;
+    } catch {
+      return;
+    }
+    done.add(sheet);
+    const owner = sheet.ownerNode;
+    if (owner?.media && /(width|height|aspect-ratio|orientation)/i.test(owner.media)) {
+      const verdict = matches(owner.media);
+      if (verdict !== null) owner.media = verdict ? "all" : "not all";
+    }
+    try {
+      rewrite(rules);
+    } catch {}
+  };
+
+  const fixAll = () => {
+    for (const sheet of document.styleSheets) fixSheet(sheet);
+    for (const host of document.querySelectorAll("*")) if (host.shadowRoot) for (const sheet of host.shadowRoot.styleSheets ?? []) fixSheet(sheet);
+  };
+
+  let queued = false;
+  const queue = () => {
+    if (queued) return;
+    queued = true;
+    setTimeout(() => {
+      queued = false;
+      fixAll();
+    }, 50);
+  };
+  probe.addEventListener("load", queue);
+  fixAll();
+  new MutationObserver(queue).observe(document, { childList: true, subtree: true });
+  addEventListener("load", queue);
+  document.addEventListener("load", queue, true);
+
+  Object.defineProperty(window, "__claude4arcViewport", { value: { size }, configurable: true });
+  dispatchEvent(new Event("resize"));
+  return size;
+}

@@ -4,6 +4,8 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { pageRuntime } from "./runtime.js";
+import { virtualViewport } from "./viewport.js";
+import { serializePage, renderMirror } from "./mirror.js";
 
 const run = promisify(execFile);
 const RUNTIME_KEY = "__claude4arcRuntime";
@@ -117,23 +119,26 @@ export function createEmulator({ callExtension, emit, log }) {
     if (clip && clip.width <= 1 && clip.height <= 1) return { data: "" };
     const tab = await callExtension("tabs.get", [tabId]);
     const format = params.format === "png" ? "png" : "jpeg";
-    const options = format === "png" ? { format } : { format, quality: params.quality ?? 80 };
-    let shown = null;
-    if (!tab.active) {
-      const [current] = await callExtension("tabs.query", [{ active: true, windowId: tab.windowId }]);
-      shown = current?.id ?? null;
-      await callExtension("tabs.update", [tabId, { active: true }]);
-      await new Promise((resolve) => setTimeout(resolve, 250));
+    const window = await callExtension("windows.getLastFocused", []).catch(() => null);
+    if (tab.active && window?.id === tab.windowId && window?.focused !== false) {
+      const options = format === "png" ? { format } : { format, quality: params.quality ?? 80 };
+      const dataUrl = await callExtension("tabs.capture", [tab.windowId, options]);
+      const data = String(dataUrl ?? "").replace(/^data:[^,]*,/, "");
+      if (!clip || !data) return { data };
+      return { data: await crop(tabId, data, clip, format) };
     }
-    let dataUrl;
-    try {
-      dataUrl = await callExtension("tabs.capture", [tab.windowId, options]);
-    } finally {
-      if (shown !== null && shown !== tabId) await callExtension("tabs.update", [shown, { active: true }]).catch(() => {});
+    return { data: await renderMirror(await pageSnapshot(tabId), { clip, format }) };
+  }
+
+  async function pageSnapshot(tabId) {
+    await sizeViewport(tabId);
+    const head = await page(tabId, `const snapshot = (${serializePage})(); const html = snapshot.html; delete snapshot.html; runtime.chunks.set("mirror", html); return { ...snapshot, length: html.length };`);
+    let html = "";
+    for (let offset = 0; offset < head.length; offset += CHUNK) {
+      html += await page(tabId, `return runtime.chunks.get("mirror").slice(${offset}, ${offset + CHUNK});`);
     }
-    const data = String(dataUrl ?? "").replace(/^data:[^,]*,/, "");
-    if (!clip || !data) return { data };
-    return { data: await crop(tabId, data, clip, format) };
+    await page(tabId, `runtime.chunks.delete("mirror"); return true;`).catch(() => {});
+    return { ...head, html };
   }
 
   async function crop(tabId, data, clip, format) {
@@ -159,20 +164,16 @@ export function createEmulator({ callExtension, emit, log }) {
     }
   }
 
-  async function showOnce(tabId) {
-    const tab = await callExtension("tabs.get", [tabId]);
-    if (!tab.active) {
-      const [current] = await callExtension("tabs.query", [{ active: true, windowId: tab.windowId }]);
-      await callExtension("tabs.update", [tabId, { active: true }]);
-      if (current && current.id !== tabId) await callExtension("tabs.update", [current.id, { active: true }]).catch(() => {});
-    }
-    const deadline = Date.now() + 1_000;
-    while (Date.now() < deadline) {
-      const [width] = await page(tabId, "return [innerWidth];").catch(() => [0]);
-      if (width > 1) return {};
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-    return {};
+  async function defaultViewport() {
+    const window = await callExtension("windows.getLastFocused", []).catch(() => null);
+    return { width: Math.max(800, (window?.width ?? 1440) - 240), height: Math.max(600, (window?.height ?? 900) - 90) };
+  }
+
+  async function sizeViewport(tabId) {
+    const entry = state(tabId);
+    entry.viewport ??= await defaultViewport();
+    const size = entry.viewport;
+    await page(tabId, `return (${virtualViewport})(${size.width}, ${size.height});`).catch(() => {});
   }
 
   async function setFiles(tabId, params) {
@@ -204,6 +205,7 @@ export function createEmulator({ callExtension, emit, log }) {
 
   async function injectScripts(tabId) {
     const entry = tabs.get(tabId);
+    await sizeViewport(tabId);
     if (!entry?.scripts.size) return;
     for (const source of entry.scripts.values()) {
       await page(tabId, `${source}\n; return true;`).catch(() => {});
@@ -246,7 +248,9 @@ export function createEmulator({ callExtension, emit, log }) {
         return { frameTree: { frame: { id: frameId(tabId), loaderId: "", url: tab.url ?? "", securityOrigin: "", mimeType: "text/html" }, childFrames: [] } };
       }
       case "Emulation.setDeviceMetricsOverride":
-        return showOnce(tabId);
+        state(tabId).viewport = { width: params.width, height: params.height };
+        await sizeViewport(tabId);
+        return {};
       case "Page.getLayoutMetrics":
         return page(tabId, "return runtime.layout();");
       case "Page.navigate":
@@ -278,9 +282,10 @@ export function createEmulator({ callExtension, emit, log }) {
   }
 
   async function attach(tabId) {
-    await callExtension("tabs.get", [tabId]);
+    const tab = await callExtension("tabs.get", [tabId]);
     const fresh = !tabs.has(tabId);
     state(tabId);
+    if (fresh && !tab.active) await sizeViewport(tabId);
     return { already: !fresh };
   }
 
