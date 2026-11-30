@@ -319,7 +319,7 @@ async function onClientRequest(client, request) {
     } else if (api === "host.linkPopup") {
       result = await linkPopup(args[0], args[1]);
     } else if (api === "host.sessions") {
-      result = [...(sessions.get(args[0])?.values() ?? [])];
+      result = emulating() ? emulator.sessions(args[0]) : [...(sessions.get(args[0])?.values() ?? [])];
     } else if (api === "host.handledDialogs") {
       result = handledDialogs.get(args[0]) ?? [];
       handledDialogs.delete(args[0]);

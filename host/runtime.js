@@ -295,7 +295,9 @@ export function pageRuntime() {
       pointer.downAt = null;
       if (!pressed) return;
       const clicked = commonAncestor(pressed, target);
+      if (clicked.closest?.("button, input, select, textarea, optgroup, option, fieldset")?.matches(":disabled")) return;
       if (params.button === "left") {
+        chooserFrom(clicked);
         fire(clicked, typeof PointerEvent === "function" ? "PointerEvent" : "MouseEvent", "click", mouseInit(spot, params, { pointerType: "mouse", pointerId: 1 }));
         if ((params.clickCount ?? 1) === 2) fire(clicked, "MouseEvent", "dblclick", mouseInit(spot, params));
       } else if (params.button === "middle") {
@@ -675,10 +677,64 @@ export function pageRuntime() {
     groups.delete(group);
   };
 
+  let chooser = null;
+  const chooserFrom = (element) => {
+    const label = element.closest?.("label");
+    const input = element.matches?.("input[type=file]") ? element : label?.control?.matches?.("input[type=file]") ? label.control : null;
+    if (!input || input.disabled) return;
+    const view = input.ownerDocument.defaultView;
+    const block = (event) => {
+      if (event.target === input || event.target === label) {
+        event.preventDefault();
+        chooser = input;
+      }
+    };
+    view.addEventListener("click", block);
+    setTimeout(() => view.removeEventListener("click", block), 0);
+  };
+  const nativeClick = HTMLInputElement.prototype.click;
+  HTMLInputElement.prototype.click = function click() {
+    if (this.type === "file") {
+      chooser = this;
+      return;
+    }
+    return nativeClick.call(this);
+  };
+  if (HTMLInputElement.prototype.showPicker) {
+    const nativePicker = HTMLInputElement.prototype.showPicker;
+    HTMLInputElement.prototype.showPicker = function showPicker() {
+      if (this.type === "file") {
+        chooser = this;
+        return;
+      }
+      return nativePicker.call(this);
+    };
+  }
+  const takeChooser = () => {
+    const input = chooser;
+    chooser = null;
+    return input ? { objectId: remember(input), multiple: input.multiple } : null;
+  };
+
+  let token = null;
+  addEventListener("message", (event) => {
+    if (typeof event.data?.__claude4arcFrameToken === "string") {
+      token = event.data.__claude4arcFrameToken;
+      event.stopImmediatePropagation();
+    }
+  }, true);
+  const frameToken = () => token;
+  const postToken = (objectId, value) => {
+    const frame = objects.get(objectId);
+    if (!frame?.contentWindow) return false;
+    frame.contentWindow.postMessage({ __claude4arcFrameToken: value }, "*");
+    return true;
+  };
+
   const bindingCalls = [];
   const bind = (name) => {
     Object.defineProperty(window, name, { value: (payload) => bindingCalls.push({ name, payload: String(payload) }), configurable: true, writable: true });
   };
 
-  return { bindingCalls, bind, objects, remote, fail, mouse, key, insertText, paste, layout, chunks, files, properties, node, release, releaseGroup };
+  return { frameToken, postToken, takeChooser, bindingCalls, bind, objects, remote, fail, mouse, key, insertText, paste, layout, chunks, files, properties, node, release, releaseGroup };
 }

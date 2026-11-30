@@ -55,7 +55,7 @@ export function createEmulator({ callExtension, emit, log }) {
   const state = (tabId) => {
     let entry = tabs.get(tabId);
     if (!entry) {
-      entry = { scripts: new Map(), url: null, bindings: new Set() };
+      entry = { scripts: new Map(), url: null, bindings: new Set(), sessions: new Map() };
       tabs.set(tabId, entry);
     }
     return entry;
@@ -79,26 +79,26 @@ export function createEmulator({ callExtension, emit, log }) {
     }
   }
 
-  async function page(tabId, body) {
-    const reply = await runSource(tabId, call(body));
+  async function page(tabId, body, frame = 0) {
+    const reply = await runSource(tabId, call(body), frame);
     if (reply.exceptionDetails) throw new Error(reply.exceptionDetails.exception?.description ?? "Page script failed");
     return reply.result;
   }
 
-  async function evaluate(tabId, params) {
+  async function evaluate(tabId, params, frame) {
     const byValue = Boolean(params.returnByValue);
     let reply;
     try {
-      reply = await runSource(tabId, evaluation(params.expression, byValue, params.objectGroup));
+      reply = await runSource(tabId, evaluation(params.expression, byValue, params.objectGroup), frame);
     } catch (error) {
       if (!/SyntaxError|Unexpected|parse/i.test(error.message)) throw error;
-      reply = await runSource(tabId, statements(params.expression, byValue, params.objectGroup));
+      reply = await runSource(tabId, statements(params.expression, byValue, params.objectGroup), frame);
     }
     if (reply.exceptionDetails) return { result: { type: "object", subtype: "error" }, exceptionDetails: reply.exceptionDetails };
     return { result: reply.result };
   }
 
-  async function callFunctionOn(tabId, params) {
+  async function callFunctionOn(tabId, params, frame) {
     const args = (params.arguments ?? []).map((arg) => (arg.objectId ? { objectId: arg.objectId } : { value: arg.value ?? null }));
     const body = `
       const target = ${params.objectId ? `runtime.objects.get(${JSON.stringify(params.objectId)})` : "globalThis"};
@@ -107,9 +107,47 @@ export function createEmulator({ callExtension, emit, log }) {
       const value = await (${params.functionDeclaration}
 ).apply(target, args);
       return runtime.remote(value, ${Boolean(params.returnByValue)}, ${JSON.stringify(params.objectGroup ?? null)});`;
-    const reply = await runSource(tabId, call(body));
+    const reply = await runSource(tabId, call(body), frame);
     if (reply.exceptionDetails) return { result: { type: "object", subtype: "error" }, exceptionDetails: reply.exceptionDetails };
     return { result: reply.result };
+  }
+
+  const sessionOf = (frame) => `claude4arc-frame:${frame}`;
+
+  function frameOf(tabId, target) {
+    if (typeof target !== "object" || !target.sessionId) return 0;
+    const session = tabs.get(tabId)?.sessions.get(target.sessionId);
+    if (!session) throw new Error("Session with given id not found.");
+    return session.frame;
+  }
+
+  async function childFrame(tabId, frame, objectId) {
+    const all = await callExtension("frames.list", [tabId]).catch(() => []);
+    const children = (all ?? []).filter((item) => item.parentFrameId === frame && item.frameId !== frame);
+    if (!children.length) return null;
+    await Promise.all(children.map((child) => page(tabId, "return true;", child.frameId).catch(() => {})));
+    const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const posted = await page(tabId, `return runtime.postToken(${JSON.stringify(objectId)}, ${JSON.stringify(token)});`, frame);
+    if (!posted) return null;
+    for (let attempt = 0; attempt < 10; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      for (const child of children) {
+        const seen = await page(tabId, "return runtime.frameToken();", child.frameId).catch(() => null);
+        if (seen === token) return child;
+      }
+    }
+    return null;
+  }
+
+  async function describeNode(tabId, params, frame) {
+    if (!params.objectId) throw new Error("Search cannot describe nodes by id");
+    const node = await page(tabId, `return runtime.node(${JSON.stringify(params.objectId)});`, frame);
+    if (node.nodeName !== "IFRAME" && node.nodeName !== "FRAME") return { node };
+    const child = await childFrame(tabId, frame, params.objectId);
+    if (!child) return { node };
+    const sessionId = sessionOf(child.frameId);
+    state(tabId).sessions.set(sessionId, { sessionId, targetId: sessionId, type: "iframe", url: child.url, parent: frame ? sessionOf(frame) : null, frame: child.frameId });
+    return { node: { ...node, frameId: sessionId } };
   }
 
   async function navigate(tabId, url) {
@@ -183,8 +221,9 @@ export function createEmulator({ callExtension, emit, log }) {
     await page(tabId, `return (${virtualViewport})(${size.width}, ${size.height});`).catch(() => {});
   }
 
-  async function setFiles(tabId, params) {
-    if (!params.objectId) throw new Error("Search can only set files on an element it found");
+  async function setFiles(tabId, params, frame = 0) {
+    const objectId = params.objectId ?? (typeof params.backendNodeId === "string" ? params.backendNodeId : null);
+    if (!objectId) throw new Error("Search can only set files on an element it found");
     const list = [];
     for (const file of params.files ?? []) {
       const bytes = (await fs.readFile(file)).toString("base64");
@@ -192,12 +231,12 @@ export function createEmulator({ callExtension, emit, log }) {
       const ids = [];
       for (let offset = 0; offset < bytes.length; offset += CHUNK) {
         const id = `${Date.now()}-${list.length}-${offset}`;
-        await page(tabId, `runtime.chunks.set(${JSON.stringify(id)}, ${JSON.stringify(bytes.slice(offset, offset + CHUNK))}); return true;`);
+        await page(tabId, `runtime.chunks.set(${JSON.stringify(id)}, ${JSON.stringify(bytes.slice(offset, offset + CHUNK))}); return true;`, frame);
         ids.push(id);
       }
       list.push({ name: path.basename(file), type: MIME[path.extname(file).toLowerCase()] ?? "", lastModified: stat.mtimeMs, chunks: ids });
     }
-    await page(tabId, `return runtime.files(${JSON.stringify(params.objectId)}, null, ${JSON.stringify(list)});`);
+    await page(tabId, `return runtime.files(${JSON.stringify(objectId)}, null, ${JSON.stringify(list)});`, frame);
     return {};
   }
 
@@ -243,20 +282,20 @@ export function createEmulator({ callExtension, emit, log }) {
 
   async function send(target, method, params = {}) {
     const tabId = typeof target === "number" ? target : target.tabId;
-    if (typeof target === "object" && target.sessionId) throw new Error("Session with given id not found.");
+    const frame = frameOf(tabId, target);
     if (NOOP.has(method)) return {};
     switch (method) {
       case "Runtime.evaluate":
-        return evaluate(tabId, params);
+        return evaluate(tabId, params, frame);
       case "Runtime.callFunctionOn":
-        return callFunctionOn(tabId, params);
+        return callFunctionOn(tabId, params, frame);
       case "Runtime.getProperties":
-        return { result: await page(tabId, `return runtime.properties(${JSON.stringify(params.objectId)}, null);`) };
+        return { result: await page(tabId, `return runtime.properties(${JSON.stringify(params.objectId)}, null);`, frame) };
       case "Runtime.releaseObject":
-        await page(tabId, `runtime.release(${JSON.stringify(params.objectId)}); return true;`).catch(() => {});
+        await page(tabId, `runtime.release(${JSON.stringify(params.objectId)}); return true;`, frame).catch(() => {});
         return {};
       case "Runtime.releaseObjectGroup":
-        await page(tabId, `runtime.releaseGroup(${JSON.stringify(params.objectGroup)}); return true;`).catch(() => {});
+        await page(tabId, `runtime.releaseGroup(${JSON.stringify(params.objectGroup)}); return true;`, frame).catch(() => {});
         return {};
       case "Runtime.addBinding":
         state(tabId).bindings.add(params.name);
@@ -264,14 +303,13 @@ export function createEmulator({ callExtension, emit, log }) {
         pollBindings();
         return {};
       case "DOM.describeNode":
-        if (!params.objectId) throw new Error("Search cannot describe nodes by id");
-        return { node: await page(tabId, `return runtime.node(${JSON.stringify(params.objectId)});`) };
+        return describeNode(tabId, params, frame);
       case "DOM.setFileInputFiles":
-        return setFiles(tabId, params);
+        return setFiles(tabId, params, frame);
       case "Page.addScriptToEvaluateOnNewDocument": {
         const identifier = String(nextScript++);
-        state(tabId).scripts.set(identifier, params.source);
-        if (params.runImmediately) await page(tabId, `${params.source}\n; return true;`).catch(() => {});
+        if (!frame) state(tabId).scripts.set(identifier, params.source);
+        if (params.runImmediately) await page(tabId, `${params.source}\n; return true;`, frame).catch(() => {});
         return { identifier };
       }
       case "Page.removeScriptToEvaluateOnNewDocument":
@@ -286,7 +324,7 @@ export function createEmulator({ callExtension, emit, log }) {
         await sizeViewport(tabId);
         return {};
       case "Page.getLayoutMetrics":
-        return page(tabId, "return runtime.layout();");
+        return page(tabId, "return runtime.layout();", frame);
       case "Page.navigate":
         return navigate(tabId, params.url);
       case "Page.reload":
@@ -296,19 +334,21 @@ export function createEmulator({ callExtension, emit, log }) {
         return capture(tabId, params);
       case "Page.handleJavaScriptDialog":
         throw new Error("No dialog is showing");
-      case "Input.dispatchMouseEvent":
-        await page(tabId, `runtime.mouse(${JSON.stringify(params)}); return true;`);
+      case "Input.dispatchMouseEvent": {
+        const chooser = await page(tabId, `runtime.mouse(${JSON.stringify(params)}); return runtime.takeChooser();`, frame);
+        if (chooser) event(tabId, "Page.fileChooserOpened", { frameId: frameId(tabId), mode: chooser.multiple ? "selectMultiple" : "selectSingle", backendNodeId: chooser.objectId });
         return {};
+      }
       case "Input.dispatchKeyEvent":
         if (params.commands?.includes("paste")) {
           const text = await clipboardText();
-          await page(tabId, `runtime.paste(${JSON.stringify(text)}); return true;`);
+          await page(tabId, `runtime.paste(${JSON.stringify(text)}); return true;`, frame);
           return {};
         }
-        await page(tabId, `runtime.key(${JSON.stringify(params)}); return true;`);
+        await page(tabId, `runtime.key(${JSON.stringify(params)}); return true;`, frame);
         return {};
       case "Input.insertText":
-        await page(tabId, `runtime.insertText(${JSON.stringify(params.text ?? "")}); return true;`);
+        await page(tabId, `runtime.insertText(${JSON.stringify(params.text ?? "")}); return true;`, frame);
         return {};
       default:
         throw new Error(`${method} isn't supported in Search`);
@@ -335,6 +375,7 @@ export function createEmulator({ callExtension, emit, log }) {
       if (details.frameId !== 0 || !tabs.has(message.tabId)) return;
       const tabId = message.tabId;
       if (message.event === "onCommitted") {
+        tabs.get(tabId).sessions.clear();
         event(tabId, "Page.frameStartedLoading", { frameId: frameId(tabId) });
         event(tabId, "Page.frameNavigated", { frame: { id: frameId(tabId), url: details.url, loaderId: `claude4arc-loader-${nextLoader++}` }, type: "Navigation" });
         injectScripts(tabId);
@@ -348,6 +389,9 @@ export function createEmulator({ callExtension, emit, log }) {
         event(tabId, "Page.navigatedWithinDocument", { frameId: frameId(tabId), url: details.url });
       }
       return;
+    }
+    if (message.type === "tabUpdated" && tabs.has(message.tabId) && message.change.url && message.change.status !== "loading") {
+      event(message.tabId, "Page.navigatedWithinDocument", { frameId: frameId(message.tabId), url: message.change.url });
     }
     if (message.type === "tabUpdated" && tabs.has(message.tabId) && !webNavigation) {
       const tabId = message.tabId;
@@ -365,5 +409,7 @@ export function createEmulator({ callExtension, emit, log }) {
     if (message.type === "tabRemoved") tabs.delete(message.tabId);
   }
 
-  return { attach, detach, send, onMessage, attached: () => [...tabs.keys()], log };
+  const sessions = (tabId) => [...(tabs.get(tabId)?.sessions.values() ?? [])];
+
+  return { attach, detach, send, onMessage, sessions, attached: () => [...tabs.keys()], log };
 }
