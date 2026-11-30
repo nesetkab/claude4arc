@@ -19,7 +19,6 @@ const NOOP = new Set([
   "Runtime.addBinding",
   "Target.setAutoAttach",
   "Emulation.setFocusEmulationEnabled",
-  "Emulation.setDeviceMetricsOverride",
   "Page.setInterceptFileChooserDialog",
   "Input.setInterceptDrags",
   "Network.enable",
@@ -160,6 +159,22 @@ export function createEmulator({ callExtension, emit, log }) {
     }
   }
 
+  async function showOnce(tabId) {
+    const tab = await callExtension("tabs.get", [tabId]);
+    if (!tab.active) {
+      const [current] = await callExtension("tabs.query", [{ active: true, windowId: tab.windowId }]);
+      await callExtension("tabs.update", [tabId, { active: true }]);
+      if (current && current.id !== tabId) await callExtension("tabs.update", [current.id, { active: true }]).catch(() => {});
+    }
+    const deadline = Date.now() + 1_000;
+    while (Date.now() < deadline) {
+      const [width] = await page(tabId, "return [innerWidth];").catch(() => [0]);
+      if (width > 1) return {};
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return {};
+  }
+
   async function setFiles(tabId, params) {
     if (!params.objectId) throw new Error("Search can only set files on an element it found");
     const list = [];
@@ -230,6 +245,8 @@ export function createEmulator({ callExtension, emit, log }) {
         const tab = await callExtension("tabs.get", [tabId]);
         return { frameTree: { frame: { id: frameId(tabId), loaderId: "", url: tab.url ?? "", securityOrigin: "", mimeType: "text/html" }, childFrames: [] } };
       }
+      case "Emulation.setDeviceMetricsOverride":
+        return showOnce(tabId);
       case "Page.getLayoutMetrics":
         return page(tabId, "return runtime.layout();");
       case "Page.navigate":
