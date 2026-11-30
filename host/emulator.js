@@ -18,7 +18,6 @@ const NOOP = new Set([
   "Runtime.enable",
   "Runtime.disable",
   "Runtime.terminateExecution",
-  "Runtime.addBinding",
   "Target.setAutoAttach",
   "Emulation.setFocusEmulationEnabled",
   "Page.setInterceptFileChooserDialog",
@@ -56,7 +55,7 @@ export function createEmulator({ callExtension, emit, log }) {
   const state = (tabId) => {
     let entry = tabs.get(tabId);
     if (!entry) {
-      entry = { scripts: new Map(), url: null };
+      entry = { scripts: new Map(), url: null, bindings: new Set() };
       tabs.set(tabId, entry);
     }
     return entry;
@@ -66,10 +65,18 @@ export function createEmulator({ callExtension, emit, log }) {
 
   const event = (tabId, method, params = {}) => emit({ type: "event", tabId, method, params });
 
-  async function runSource(tabId, source) {
-    const reply = await callExtension("page.run", [{ tabId, frameIds: [0] }, source, "MAIN"]);
-    if (!reply?.claude4arc) throw new Error(`Page ${tabId} did not run the script (it may be loading or blocked)`);
-    return reply;
+  async function runSource(tabId, source, frame = 0) {
+    const deadline = Date.now() + 8_000;
+    for (;;) {
+      const reply = await callExtension("page.run", [{ tabId, frameIds: [frame] }, source, "MAIN"]).catch((error) => {
+        if (/Could not execute script|frame|loading/i.test(error.message)) return null;
+        throw error;
+      });
+      if (reply?.claude4arc) return reply;
+      const tab = await callExtension("tabs.get", [tabId]);
+      if (tab.status !== "loading" || Date.now() > deadline) throw new Error(`Page ${tabId} did not run the script (it may be loading or blocked)`);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
   }
 
   async function page(tabId, body) {
@@ -203,9 +210,31 @@ export function createEmulator({ callExtension, emit, log }) {
     }
   }
 
+  async function installBindings(tabId) {
+    const names = [...(tabs.get(tabId)?.bindings ?? [])];
+    if (names.length) await page(tabId, `for (const name of ${JSON.stringify(names)}) runtime.bind(name); return true;`).catch(() => {});
+  }
+
+  let polling = null;
+  const pollBindings = () => {
+    polling ??= setInterval(async () => {
+      const bound = [...tabs.entries()].filter(([, entry]) => entry.bindings.size);
+      if (!bound.length) {
+        clearInterval(polling);
+        polling = null;
+        return;
+      }
+      for (const [tabId] of bound) {
+        const calls = await page(tabId, "return runtime.bindingCalls.splice(0);").catch(() => []);
+        for (const call of calls) event(tabId, "Runtime.bindingCalled", { name: call.name, payload: call.payload, executionContextId: 1 });
+      }
+    }, 200);
+  };
+
   async function injectScripts(tabId) {
     const entry = tabs.get(tabId);
     await sizeViewport(tabId);
+    await installBindings(tabId);
     if (!entry?.scripts.size) return;
     for (const source of entry.scripts.values()) {
       await page(tabId, `${source}\n; return true;`).catch(() => {});
@@ -228,6 +257,11 @@ export function createEmulator({ callExtension, emit, log }) {
         return {};
       case "Runtime.releaseObjectGroup":
         await page(tabId, `runtime.releaseGroup(${JSON.stringify(params.objectGroup)}); return true;`).catch(() => {});
+        return {};
+      case "Runtime.addBinding":
+        state(tabId).bindings.add(params.name);
+        await installBindings(tabId);
+        pollBindings();
         return {};
       case "DOM.describeNode":
         if (!params.objectId) throw new Error("Search cannot describe nodes by id");
@@ -285,8 +319,9 @@ export function createEmulator({ callExtension, emit, log }) {
     const tab = await callExtension("tabs.get", [tabId]);
     const fresh = !tabs.has(tabId);
     state(tabId);
-    if (fresh && !tab.active) await sizeViewport(tabId);
-    return { already: !fresh };
+    const blank = !tab.url || tab.url === "about:blank";
+    if (fresh && !tab.active && !blank) await sizeViewport(tabId);
+    return { already: !fresh && !blank };
   }
 
   function detach(tabId) {

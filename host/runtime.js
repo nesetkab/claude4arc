@@ -219,6 +219,8 @@ export function pageRuntime() {
       firePointer(node, "pointerenter", spot, params, { bubbles: false, relatedTarget: previous });
       fire(node, "MouseEvent", "mouseenter", mouseInit(spot, params, { bubbles: false, relatedTarget: previous }));
     }
+    if (previous) for (const node of ancestors(previous)) node.removeAttribute?.("data-claude4arc-hover");
+    for (const node of ancestors(next)) node.setAttribute?.("data-claude4arc-hover", "");
     pointer.hover = next;
   };
 
@@ -673,5 +675,10 @@ export function pageRuntime() {
     groups.delete(group);
   };
 
-  return { objects, remote, fail, mouse, key, insertText, paste, layout, chunks, files, properties, node, release, releaseGroup };
+  const bindingCalls = [];
+  const bind = (name) => {
+    Object.defineProperty(window, name, { value: (payload) => bindingCalls.push({ name, payload: String(payload) }), configurable: true, writable: true });
+  };
+
+  return { bindingCalls, bind, objects, remote, fail, mouse, key, insertText, paste, layout, chunks, files, properties, node, release, releaseGroup };
 }

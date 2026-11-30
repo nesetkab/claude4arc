@@ -33,7 +33,14 @@ async function messageTab(tabId, message, options) {
 
 const debuggee = (target) => (typeof target === "number" ? { tabId: target } : target);
 
-const hasDebugger = typeof chrome.debugger?.onEvent?.addListener === "function";
+const hasDebugger = typeof chrome.debugger?.attach === "function" && /\[native code\]/.test(String(chrome.debugger.attach));
+
+async function registerEarly() {
+  if (hasDebugger || !chrome.scripting?.registerContentScripts) return;
+  const script = { id: "claude4arc-early", matches: ["<all_urls>"], js: ["early.js"], runAt: "document_start", world: "MAIN" };
+  await chrome.scripting.unregisterContentScripts({ ids: [script.id] }).catch(() => {});
+  await chrome.scripting.registerContentScripts([script]).catch(() => {});
+}
 
 function inlined(source) {
   const run = function () {};
@@ -141,14 +148,16 @@ function connect() {
     port = chrome.runtime.connectNative(HOST_NAME);
   } catch {
     port = null;
-    scheduleReconnect();
+    scheduleReregisterEarly();
+connect();
     return;
   }
   port.onMessage.addListener(handle);
   port.onDisconnect.addListener(() => {
     void chrome.runtime.lastError;
     port = null;
-    scheduleReconnect();
+    scheduleReregisterEarly();
+connect();
   });
   post({ type: "hello", version: chrome.runtime.getManifest().version });
 }
@@ -199,4 +208,5 @@ chrome.alarms.onAlarm.addListener(connect);
 chrome.runtime.onStartup.addListener(connect);
 chrome.runtime.onInstalled.addListener(connect);
 
+registerEarly();
 connect();
