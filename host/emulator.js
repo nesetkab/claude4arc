@@ -1,0 +1,312 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { pageRuntime } from "./runtime.js";
+
+const run = promisify(execFile);
+const RUNTIME_KEY = "__claude4arcRuntime";
+const RUNTIME = `(globalThis[${JSON.stringify(RUNTIME_KEY)}] ?? (Object.defineProperty(globalThis, ${JSON.stringify(RUNTIME_KEY)}, { value: (${pageRuntime})(), configurable: true }), globalThis[${JSON.stringify(RUNTIME_KEY)}]))`;
+const CHUNK = 512 * 1024;
+const MIME = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".pdf": "application/pdf", ".txt": "text/plain", ".csv": "text/csv", ".json": "application/json", ".zip": "application/zip", ".svg": "image/svg+xml" };
+const NOOP = new Set([
+  "Page.enable",
+  "Page.disable",
+  "Runtime.enable",
+  "Runtime.disable",
+  "Runtime.terminateExecution",
+  "Runtime.addBinding",
+  "Target.setAutoAttach",
+  "Emulation.setFocusEmulationEnabled",
+  "Emulation.setDeviceMetricsOverride",
+  "Page.setInterceptFileChooserDialog",
+  "Input.setInterceptDrags",
+  "Network.enable",
+  "DOM.enable",
+]);
+
+const wrap = (body) => `async () => {
+  const runtime = ${RUNTIME};
+  try {
+${body}
+  } catch (error) {
+    return { claude4arc: true, ...runtime.fail(error) };
+  }
+}`;
+
+const evaluation = (expression, byValue, group) =>
+  wrap(`    const value = await (${expression}
+);
+    return { claude4arc: true, result: runtime.remote(value, ${byValue}, ${JSON.stringify(group ?? null)}) };`);
+
+const statements = (expression, byValue, group) =>
+  wrap(`    const value = await (0, eval)(${JSON.stringify(expression)});
+    return { claude4arc: true, result: runtime.remote(value, ${byValue}, ${JSON.stringify(group ?? null)}) };`);
+
+const call = (body) => wrap(`    return { claude4arc: true, result: await (async () => { ${body} })() };`);
+
+export function createEmulator({ callExtension, emit, log }) {
+  const tabs = new Map();
+  let nextScript = 1;
+  let nextLoader = 1;
+  let webNavigation = false;
+
+  const state = (tabId) => {
+    let entry = tabs.get(tabId);
+    if (!entry) {
+      entry = { scripts: new Map(), url: null };
+      tabs.set(tabId, entry);
+    }
+    return entry;
+  };
+
+  const frameId = (tabId) => `claude4arc-frame-${tabId}`;
+
+  const event = (tabId, method, params = {}) => emit({ type: "event", tabId, method, params });
+
+  async function runSource(tabId, source) {
+    const reply = await callExtension("page.run", [{ tabId, frameIds: [0] }, source, "MAIN"]);
+    if (!reply?.claude4arc) throw new Error(`Page ${tabId} did not run the script (it may be loading or blocked)`);
+    return reply;
+  }
+
+  async function page(tabId, body) {
+    const reply = await runSource(tabId, call(body));
+    if (reply.exceptionDetails) throw new Error(reply.exceptionDetails.exception?.description ?? "Page script failed");
+    return reply.result;
+  }
+
+  async function evaluate(tabId, params) {
+    const byValue = Boolean(params.returnByValue);
+    let reply;
+    try {
+      reply = await runSource(tabId, evaluation(params.expression, byValue, params.objectGroup));
+    } catch (error) {
+      if (!/SyntaxError|Unexpected|parse/i.test(error.message)) throw error;
+      reply = await runSource(tabId, statements(params.expression, byValue, params.objectGroup));
+    }
+    if (reply.exceptionDetails) return { result: { type: "object", subtype: "error" }, exceptionDetails: reply.exceptionDetails };
+    return { result: reply.result };
+  }
+
+  async function callFunctionOn(tabId, params) {
+    const args = (params.arguments ?? []).map((arg) => (arg.objectId ? { objectId: arg.objectId } : { value: arg.value ?? null }));
+    const body = `
+      const target = ${params.objectId ? `runtime.objects.get(${JSON.stringify(params.objectId)})` : "globalThis"};
+      if (target === undefined) throw new Error("Could not find object with given id");
+      const args = ${JSON.stringify(args)}.map((arg) => ("objectId" in arg ? runtime.objects.get(arg.objectId) : arg.value));
+      const value = await (${params.functionDeclaration}
+).apply(target, args);
+      return runtime.remote(value, ${Boolean(params.returnByValue)}, ${JSON.stringify(params.objectGroup ?? null)});`;
+    const reply = await runSource(tabId, call(body));
+    if (reply.exceptionDetails) return { result: { type: "object", subtype: "error" }, exceptionDetails: reply.exceptionDetails };
+    return { result: reply.result };
+  }
+
+  async function navigate(tabId, url) {
+    const tab = await callExtension("tabs.get", [tabId]);
+    const strip = (value) => String(value ?? "").split("#")[0];
+    const sameDocument = tab.url && strip(tab.url) === strip(url) && url.includes("#") && tab.url !== url;
+    state(tabId).url = url;
+    await callExtension("tabs.update", [tabId, { url }]);
+    return sameDocument ? { frameId: frameId(tabId) } : { frameId: frameId(tabId), loaderId: `claude4arc-loader-${nextLoader++}` };
+  }
+
+  async function capture(tabId, params) {
+    const clip = params.clip;
+    if (clip && clip.width <= 1 && clip.height <= 1) return { data: "" };
+    const tab = await callExtension("tabs.get", [tabId]);
+    const format = params.format === "png" ? "png" : "jpeg";
+    const options = format === "png" ? { format } : { format, quality: params.quality ?? 80 };
+    let shown = null;
+    if (!tab.active) {
+      const [current] = await callExtension("tabs.query", [{ active: true, windowId: tab.windowId }]);
+      shown = current?.id ?? null;
+      await callExtension("tabs.update", [tabId, { active: true }]);
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    let dataUrl;
+    try {
+      dataUrl = await callExtension("tabs.capture", [tab.windowId, options]);
+    } finally {
+      if (shown !== null && shown !== tabId) await callExtension("tabs.update", [shown, { active: true }]).catch(() => {});
+    }
+    const data = String(dataUrl ?? "").replace(/^data:[^,]*,/, "");
+    if (!clip || !data) return { data };
+    return { data: await crop(tabId, data, clip, format) };
+  }
+
+  async function crop(tabId, data, clip, format) {
+    const metrics = await page(tabId, "return runtime.layout();");
+    const ratio = metrics.devicePixelRatio || 1;
+    const view = metrics.cssVisualViewport;
+    const left = Math.max(0, clip.x - view.pageX);
+    const top = Math.max(0, clip.y - view.pageY);
+    const right = Math.min(view.clientWidth, clip.x - view.pageX + clip.width);
+    const bottom = Math.min(view.clientHeight, clip.y - view.pageY + clip.height);
+    if (right <= left || bottom <= top) return data;
+    const file = path.join(os.tmpdir(), `claude4arc-crop-${process.pid}-${Date.now()}.${format === "png" ? "png" : "jpg"}`);
+    await fs.writeFile(file, Buffer.from(data, "base64"));
+    try {
+      const height = Math.round((bottom - top) * ratio);
+      const width = Math.round((right - left) * ratio);
+      await run("sips", ["--cropToHeightWidth", String(height), String(width), "--cropOffset", String(Math.round(top * ratio)), String(Math.round(left * ratio)), file]);
+      return (await fs.readFile(file)).toString("base64");
+    } catch {
+      return data;
+    } finally {
+      await fs.rm(file, { force: true });
+    }
+  }
+
+  async function setFiles(tabId, params) {
+    if (!params.objectId) throw new Error("Search can only set files on an element it found");
+    const list = [];
+    for (const file of params.files ?? []) {
+      const bytes = (await fs.readFile(file)).toString("base64");
+      const stat = await fs.stat(file);
+      const ids = [];
+      for (let offset = 0; offset < bytes.length; offset += CHUNK) {
+        const id = `${Date.now()}-${list.length}-${offset}`;
+        await page(tabId, `runtime.chunks.set(${JSON.stringify(id)}, ${JSON.stringify(bytes.slice(offset, offset + CHUNK))}); return true;`);
+        ids.push(id);
+      }
+      list.push({ name: path.basename(file), type: MIME[path.extname(file).toLowerCase()] ?? "", lastModified: stat.mtimeMs, chunks: ids });
+    }
+    await page(tabId, `return runtime.files(${JSON.stringify(params.objectId)}, null, ${JSON.stringify(list)});`);
+    return {};
+  }
+
+  async function clipboardText() {
+    try {
+      const { stdout } = await run("pbpaste", [], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+      return stdout;
+    } catch {
+      return "";
+    }
+  }
+
+  async function injectScripts(tabId) {
+    const entry = tabs.get(tabId);
+    if (!entry?.scripts.size) return;
+    for (const source of entry.scripts.values()) {
+      await page(tabId, `${source}\n; return true;`).catch(() => {});
+    }
+  }
+
+  async function send(target, method, params = {}) {
+    const tabId = typeof target === "number" ? target : target.tabId;
+    if (typeof target === "object" && target.sessionId) throw new Error("Session with given id not found.");
+    if (NOOP.has(method)) return {};
+    switch (method) {
+      case "Runtime.evaluate":
+        return evaluate(tabId, params);
+      case "Runtime.callFunctionOn":
+        return callFunctionOn(tabId, params);
+      case "Runtime.getProperties":
+        return { result: await page(tabId, `return runtime.properties(${JSON.stringify(params.objectId)}, null);`) };
+      case "Runtime.releaseObject":
+        await page(tabId, `runtime.release(${JSON.stringify(params.objectId)}); return true;`).catch(() => {});
+        return {};
+      case "Runtime.releaseObjectGroup":
+        await page(tabId, `runtime.releaseGroup(${JSON.stringify(params.objectGroup)}); return true;`).catch(() => {});
+        return {};
+      case "DOM.describeNode":
+        if (!params.objectId) throw new Error("Search cannot describe nodes by id");
+        return { node: await page(tabId, `return runtime.node(${JSON.stringify(params.objectId)});`) };
+      case "DOM.setFileInputFiles":
+        return setFiles(tabId, params);
+      case "Page.addScriptToEvaluateOnNewDocument": {
+        const identifier = String(nextScript++);
+        state(tabId).scripts.set(identifier, params.source);
+        if (params.runImmediately) await page(tabId, `${params.source}\n; return true;`).catch(() => {});
+        return { identifier };
+      }
+      case "Page.removeScriptToEvaluateOnNewDocument":
+        tabs.get(tabId)?.scripts.delete(params.identifier);
+        return {};
+      case "Page.getFrameTree": {
+        const tab = await callExtension("tabs.get", [tabId]);
+        return { frameTree: { frame: { id: frameId(tabId), loaderId: "", url: tab.url ?? "", securityOrigin: "", mimeType: "text/html" }, childFrames: [] } };
+      }
+      case "Page.getLayoutMetrics":
+        return page(tabId, "return runtime.layout();");
+      case "Page.navigate":
+        return navigate(tabId, params.url);
+      case "Page.reload":
+        await callExtension("tabs.reload", [tabId]);
+        return {};
+      case "Page.captureScreenshot":
+        return capture(tabId, params);
+      case "Page.handleJavaScriptDialog":
+        throw new Error("No dialog is showing");
+      case "Input.dispatchMouseEvent":
+        await page(tabId, `runtime.mouse(${JSON.stringify(params)}); return true;`);
+        return {};
+      case "Input.dispatchKeyEvent":
+        if (params.commands?.includes("paste")) {
+          const text = await clipboardText();
+          await page(tabId, `runtime.paste(${JSON.stringify(text)}); return true;`);
+          return {};
+        }
+        await page(tabId, `runtime.key(${JSON.stringify(params)}); return true;`);
+        return {};
+      case "Input.insertText":
+        await page(tabId, `runtime.insertText(${JSON.stringify(params.text ?? "")}); return true;`);
+        return {};
+      default:
+        throw new Error(`${method} isn't supported in Search`);
+    }
+  }
+
+  async function attach(tabId) {
+    await callExtension("tabs.get", [tabId]);
+    const fresh = !tabs.has(tabId);
+    state(tabId);
+    return { already: !fresh };
+  }
+
+  function detach(tabId) {
+    tabs.delete(tabId);
+  }
+
+  function onMessage(message) {
+    if (message.type === "navigation") {
+      webNavigation = true;
+      const { details } = message;
+      if (details.frameId !== 0 || !tabs.has(message.tabId)) return;
+      const tabId = message.tabId;
+      if (message.event === "onCommitted") {
+        event(tabId, "Page.frameStartedLoading", { frameId: frameId(tabId) });
+        event(tabId, "Page.frameNavigated", { frame: { id: frameId(tabId), url: details.url, loaderId: `claude4arc-loader-${nextLoader++}` }, type: "Navigation" });
+        injectScripts(tabId);
+      }
+      if (message.event === "onDOMContentLoaded") event(tabId, "Page.domContentEventFired", { timestamp: details.timeStamp / 1000 });
+      if (message.event === "onCompleted") {
+        event(tabId, "Page.loadEventFired", { timestamp: details.timeStamp / 1000 });
+        event(tabId, "Page.frameStoppedLoading", { frameId: frameId(tabId) });
+      }
+      if (message.event === "onHistoryStateUpdated" || message.event === "onReferenceFragmentUpdated") {
+        event(tabId, "Page.navigatedWithinDocument", { frameId: frameId(tabId), url: details.url });
+      }
+      return;
+    }
+    if (message.type === "tabUpdated" && tabs.has(message.tabId) && !webNavigation) {
+      const tabId = message.tabId;
+      if (message.change.status === "loading") {
+        event(tabId, "Page.frameStartedLoading", { frameId: frameId(tabId) });
+        if (message.change.url) event(tabId, "Page.frameNavigated", { frame: { id: frameId(tabId), url: message.change.url }, type: "Navigation" });
+        injectScripts(tabId);
+      }
+      if (message.change.status === "complete") {
+        event(tabId, "Page.domContentEventFired", { timestamp: Date.now() / 1000 });
+        event(tabId, "Page.loadEventFired", { timestamp: Date.now() / 1000 });
+        event(tabId, "Page.frameStoppedLoading", { frameId: frameId(tabId) });
+      }
+    }
+    if (message.type === "tabRemoved") tabs.delete(message.tabId);
+  }
+
+  return { attach, detach, send, onMessage, attached: () => [...tabs.keys()], log };
+}

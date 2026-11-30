@@ -9,8 +9,10 @@
     "debugger",
     "downloads",
     "nativeMessaging",
+    "scripting",
     "storage",
-    "tabs"
+    "tabs",
+    "webNavigation"
   ],
   "host_permissions": [
     "<all_urls>"

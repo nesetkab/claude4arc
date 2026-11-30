@@ -33,6 +33,30 @@ async function messageTab(tabId, message, options) {
 
 const debuggee = (target) => (typeof target === "number" ? { tabId: target } : target);
 
+const hasDebugger = typeof chrome.debugger?.onEvent?.addListener === "function";
+
+function inlined(source) {
+  const run = function () {};
+  Object.defineProperty(run, "toString", { value: () => source });
+  return run;
+}
+
+function evaluated(source) {
+  return (0, eval)(source)();
+}
+
+async function runInPage(target, source, world = "MAIN") {
+  const details = { target, world };
+  try {
+    const [first] = await chrome.scripting.executeScript({ ...details, func: inlined(source) });
+    if (first?.result?.claude4arc) return first.result;
+  } catch (error) {
+    if (!/SyntaxError|parse|Unexpected/i.test(String(error?.message))) throw error;
+  }
+  const [first] = await chrome.scripting.executeScript({ ...details, func: evaluated, args: [source] });
+  return first?.result ?? null;
+}
+
 const handlers = {
   "tabs.query": (query) => chrome.tabs.query(query ?? {}),
   "tabs.get": (tabId) => chrome.tabs.get(tabId),
@@ -49,11 +73,16 @@ const handlers = {
   "debugger.detach": (target) => chrome.debugger.detach(debuggee(target)),
   "debugger.send": (target, method, params) => chrome.debugger.sendCommand(debuggee(target), method, params ?? {}),
   "debugger.getTargets": () => chrome.debugger.getTargets(),
+  "page.run": (target, source, world) => runInPage(target, source, world),
+  "tabs.capture": (windowId, options) => chrome.tabs.captureVisibleTab(windowId, options ?? {}),
+  "frames.list": (tabId) => chrome.webNavigation.getAllFrames({ tabId }),
   "extension.info": () => ({
     version: chrome.runtime.getManifest().version,
     id: chrome.runtime.id,
+    url: chrome.runtime.getURL(""),
     userAgent: navigator.userAgent,
-    features: ["sessions", "reload", "guard", "downloads", "sweep-once"],
+    debugger: hasDebugger,
+    features: ["sessions", "reload", "guard", "downloads", "sweep-once", "page-run"],
   }),
   "guard.enable": async (tabId) => {
     await setAgentTab(tabId, true);
@@ -122,13 +151,23 @@ function connect() {
   post({ type: "hello", version: chrome.runtime.getManifest().version });
 }
 
-chrome.debugger.onEvent.addListener((source, method, params) => {
-  post({ type: "event", tabId: source.tabId, sessionId: source.sessionId, method, params: params ?? {} });
+if (hasDebugger) {
+  chrome.debugger.onEvent.addListener((source, method, params) => {
+    post({ type: "event", tabId: source.tabId, sessionId: source.sessionId, method, params: params ?? {} });
+  });
+
+  chrome.debugger.onDetach.addListener((source, reason) => {
+    post({ type: "detached", tabId: source.tabId, reason });
+  });
+}
+
+chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
+  post({ type: "tabUpdated", tabId, change, tab });
 });
 
-chrome.debugger.onDetach.addListener((source, reason) => {
-  post({ type: "detached", tabId: source.tabId, reason });
-});
+for (const name of ["onCommitted", "onDOMContentLoaded", "onCompleted", "onHistoryStateUpdated", "onReferenceFragmentUpdated", "onErrorOccurred"]) {
+  chrome.webNavigation?.[name]?.addListener((details) => post({ type: "navigation", event: name, tabId: details.tabId, details }));
+}
 
 chrome.tabs.onCreated.addListener((tab) => {
   post({ type: "tabCreated", tab });
@@ -139,11 +178,11 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   setAgentTab(tabId, false).catch(() => {});
 });
 
-chrome.downloads.onCreated.addListener((item) => {
+chrome.downloads?.onCreated?.addListener((item) => {
   post({ type: "download", event: "created", item });
 });
 
-chrome.downloads.onChanged.addListener((delta) => {
+chrome.downloads?.onChanged?.addListener((delta) => {
   post({ type: "download", event: "changed", delta });
 });
 

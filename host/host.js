@@ -1,14 +1,17 @@
 import net from "node:net";
 import fs from "node:fs";
 import { STATE_DIR, LOG_PATH } from "../lib/paths.js";
-import { browserOfProcess, socketPath, LEGACY_SOCKET } from "../lib/browsers.js";
+import { browserOfProcess, socketPath, LEGACY_SOCKET, BROWSERS } from "../lib/browsers.js";
 import { rotateLog, pruneScreenshots, pruneTempFiles } from "../lib/housekeeping.js";
 import { blockedBy, readBlocklist } from "../lib/blocklist.js";
+import { createEmulator } from "./emulator.js";
 
 fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
 await rotateLog().catch(() => {});
 pruneScreenshots().catch(() => {});
 pruneTempFiles().catch(() => {});
+
+const browserOfKey = (key) => BROWSERS.find((browser) => browser.key === key) ?? null;
 
 function log(...parts) {
   fs.appendFileSync(LOG_PATH, `${new Date().toISOString()} ${parts.join(" ")}\n`);
@@ -28,7 +31,12 @@ const autoAttached = new Set();
 const shimScripts = new Map();
 
 const debuggee = (tabId, sessionId) => (sessionId ? { tabId, sessionId } : tabId);
-const send = (tabId, sessionId, method, params = {}) => callExtension("debugger.send", [debuggee(tabId, sessionId), method, params]);
+const send = (tabId, sessionId, method, params = {}) =>
+  emulating() ? emulator.send(debuggee(tabId, sessionId), method, params) : callExtension("debugger.send", [debuggee(tabId, sessionId), method, params]);
+const NO_DEBUGGER = /isn't available in|debugger is not defined|Cannot read properties of undefined \(reading 'attach'\)/i;
+let noDebugger = false;
+const emulator = createEmulator({ callExtension: (api, args) => callExtension(api, args), emit: (message) => onExtensionMessage(message), log: (...parts) => log(...parts) });
+const emulating = () => noDebugger || process.env.CLAUDE4ARC_EMULATE === "1" || browserOfKey(BROWSER)?.emulated === true;
 
 const popupLinks = new Map();
 
@@ -180,6 +188,11 @@ function onExtensionMessage(message) {
     return;
   }
   if (message.type) {
+    if (message.type === "navigation" || message.type === "tabUpdated") {
+      if (emulating()) emulator.onMessage(message);
+      return;
+    }
+    if (message.type === "tabRemoved") emulator.onMessage(message);
     if (message.type === "tabRemoved" && popupLinks.has(message.tabId)) callOpener(popupLinks.get(message.tabId), "close");
     if (message.type === "detached" || message.type === "tabRemoved") forgetTab(message.tabId);
     if (message.type === "event") onPopupEvent(message);
@@ -251,6 +264,11 @@ process.stdin.on("end", () => {
 });
 
 async function attach(tabId) {
+  if (emulating()) {
+    const result = await emulator.attach(tabId);
+    attached.add(tabId);
+    return result;
+  }
   if (attached.has(tabId)) {
     await enableAutoAttach(tabId, false);
     return { already: true };
@@ -261,6 +279,11 @@ async function attach(tabId) {
     await enableAutoAttach(tabId, false);
     return { already: false };
   } catch (error) {
+    if (NO_DEBUGGER.test(error.message)) {
+      noDebugger = true;
+      log("no debugger in this browser, emulating:", error.message);
+      return attach(tabId);
+    }
     if (!/already attached/i.test(error.message)) throw error;
     const probe = send(tabId, null, "Runtime.evaluate", { expression: "0" }).then(() => true, () => false);
     const ours = await Promise.race([probe, new Promise((resolve) => setTimeout(resolve, PROBE_TIMEOUT_MS, true))]);
@@ -279,7 +302,7 @@ async function onClientRequest(client, request) {
     if (!Array.isArray(args)) throw new Error("Bad request: args must be an array");
     let result;
     if (api === "host.status") {
-      result = { host: { pid: process.pid, node: process.version, browser: BROWSER }, extension: extensionInfo, attached: [...attached] };
+      result = { host: { pid: process.pid, node: process.version, browser: BROWSER, emulated: emulating() }, extension: extensionInfo, attached: [...attached] };
     } else if (api === "host.dialog") {
       result = dialogs.get(args[0]) ?? null;
     } else if (api === "host.autoDialogs") {
@@ -302,6 +325,14 @@ async function onClientRequest(client, request) {
       handledDialogs.delete(args[0]);
     } else if (api === "debugger.attach") {
       result = await attach(args[0]);
+    } else if (emulating() && api === "debugger.send") {
+      result = await emulator.send(args[0], args[1], args[2]);
+    } else if (emulating() && api === "debugger.detach") {
+      forgetTab(args[0]);
+      emulator.detach(args[0]);
+      result = null;
+    } else if (emulating() && api === "debugger.getTargets") {
+      result = [];
     } else {
       if (api === "debugger.detach") forgetTab(args[0]);
       result = await callExtension(api, args);
