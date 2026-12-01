@@ -47,6 +47,10 @@ async function registerEarly() {
   );
 }
 
+const openers = new Map();
+
+const withOpener = (tab) => (tab && tab.openerTabId == null && openers.has(tab.id) ? { ...tab, openerTabId: openers.get(tab.id) } : tab);
+
 function inlined(source) {
   const run = function () {};
   Object.defineProperty(run, "toString", { value: () => source });
@@ -77,9 +81,13 @@ async function runInPage(target, source, world = "MAIN") {
 }
 
 const handlers = {
-  "tabs.query": (query) => chrome.tabs.query(query ?? {}),
-  "tabs.get": (tabId) => chrome.tabs.get(tabId),
-  "tabs.create": (props) => chrome.tabs.create(props ?? {}),
+  "tabs.query": async (query) => (await chrome.tabs.query(query ?? {})).map(withOpener),
+  "tabs.get": async (tabId) => withOpener(await chrome.tabs.get(tabId)),
+  "tabs.create": async (props) => {
+    const tab = await chrome.tabs.create(props ?? {});
+    if (props?.openerTabId != null && tab.openerTabId == null) openers.set(tab.id, props.openerTabId);
+    return withOpener(tab);
+  },
   "tabs.update": (tabId, props) => chrome.tabs.update(tabId, props),
   "tabs.remove": (tabId) => chrome.tabs.remove(tabId),
   "tabs.reload": (tabId) => chrome.tabs.reload(tabId),
@@ -161,16 +169,14 @@ function connect() {
     port = chrome.runtime.connectNative(HOST_NAME);
   } catch {
     port = null;
-    scheduleReregisterEarly();
-connect();
+    scheduleReconnect();
     return;
   }
   port.onMessage.addListener(handle);
   port.onDisconnect.addListener(() => {
     void chrome.runtime.lastError;
     port = null;
-    scheduleReregisterEarly();
-connect();
+    scheduleReconnect();
   });
   post({ type: "hello", version: chrome.runtime.getManifest().version });
 }
@@ -198,6 +204,7 @@ chrome.tabs.onCreated.addListener((tab) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  openers.delete(tabId);
   post({ type: "tabRemoved", tabId });
   setAgentTab(tabId, false).catch(() => {});
 });

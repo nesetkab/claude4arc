@@ -11,6 +11,8 @@ const run = promisify(execFile);
 const RUNTIME_KEY = "__claude4arcRuntime";
 const RUNTIME = `(globalThis[${JSON.stringify(RUNTIME_KEY)}] ?? (Object.defineProperty(globalThis, ${JSON.stringify(RUNTIME_KEY)}, { value: (${pageRuntime})(), configurable: true }), globalThis[${JSON.stringify(RUNTIME_KEY)}]))`;
 const CHUNK = 512 * 1024;
+const NAVIGATE_WAIT_MS = 15_000;
+const LOAD_FAILED = "Search could not load the page: the site is unreachable, refused the connection, or was blocked";
 const MIME = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".pdf": "application/pdf", ".txt": "text/plain", ".csv": "text/csv", ".json": "application/json", ".zip": "application/zip", ".svg": "image/svg+xml" };
 const NOOP = new Set([
   "Page.enable",
@@ -73,6 +75,8 @@ export function createEmulator({ callExtension, emit, log }) {
         throw error;
       });
       if (reply?.claude4arc) return reply;
+      const failed = tabs.get(tabId)?.failed;
+      if (failed && frame === 0) throw new Error(`The tab shows Search's error page (${failed}). Use goto or reload.`);
       const tab = await callExtension("tabs.get", [tabId]);
       if (tab.status !== "loading" || Date.now() > deadline) throw new Error(`Page ${tabId} did not run the script (it may be loading or blocked)`);
       await new Promise((resolve) => setTimeout(resolve, 100));
@@ -172,9 +176,21 @@ export function createEmulator({ callExtension, emit, log }) {
     const tab = await callExtension("tabs.get", [tabId]);
     const strip = (value) => String(value ?? "").split("#")[0];
     const sameDocument = tab.url && strip(tab.url) === strip(url) && url.includes("#") && tab.url !== url;
-    state(tabId).url = url;
+    const entry = state(tabId);
+    entry.url = url;
+    if (sameDocument) {
+      await callExtension("tabs.update", [tabId, { url }]);
+      return { frameId: frameId(tabId) };
+    }
+    const settled = new Promise((resolve) => {
+      entry.committing = resolve;
+      setTimeout(resolve, NAVIGATE_WAIT_MS);
+    });
     await callExtension("tabs.update", [tabId, { url }]);
-    return sameDocument ? { frameId: frameId(tabId) } : { frameId: frameId(tabId), loaderId: `claude4arc-loader-${nextLoader++}` };
+    const outcome = await settled;
+    entry.committing = null;
+    const result = { frameId: frameId(tabId), loaderId: `claude4arc-loader-${nextLoader++}` };
+    return outcome?.error ? { ...result, errorText: outcome.error } : result;
   }
 
   async function capture(tabId, params) {
@@ -236,7 +252,10 @@ export function createEmulator({ callExtension, emit, log }) {
     const entry = state(tabId);
     entry.viewport ??= await defaultViewport();
     const size = entry.viewport;
-    await page(tabId, `return (${virtualViewport})(${size.width}, ${size.height});`).catch(() => {});
+    return page(tabId, `return (${virtualViewport})(${size.width}, ${size.height});`).then(
+      () => true,
+      () => false,
+    );
   }
 
   async function setFiles(tabId, params, frame = 0) {
@@ -381,14 +400,23 @@ export function createEmulator({ callExtension, emit, log }) {
   async function attach(tabId) {
     const tab = await callExtension("tabs.get", [tabId]);
     const fresh = !tabs.has(tabId);
-    state(tabId);
+    const entry = state(tabId);
     const blank = !tab.url || tab.url === "about:blank";
-    if (fresh && !tab.active && !blank) await sizeViewport(tabId);
-    return { already: !fresh && !blank };
+    if (fresh && !tab.active && !blank && !(await sizeViewport(tabId)) && tab.status === "complete" && /^https?:/.test(tab.url)) entry.failed = LOAD_FAILED;
+    return { already: !fresh && !blank && !entry.failed };
   }
 
   function detach(tabId) {
     tabs.delete(tabId);
+  }
+
+  function loadFailed(tabId, error) {
+    const entry = tabs.get(tabId);
+    if (!entry || entry.failed) return;
+    entry.failed = error || LOAD_FAILED;
+    entry.committing?.({ error: entry.failed });
+    event(tabId, "Page.loadEventFired", { timestamp: Date.now() / 1000 });
+    event(tabId, "Page.frameStoppedLoading", { frameId: frameId(tabId) });
   }
 
   function onMessage(message) {
@@ -397,7 +425,11 @@ export function createEmulator({ callExtension, emit, log }) {
       const { details } = message;
       if (details.frameId !== 0 || !tabs.has(message.tabId)) return;
       const tabId = message.tabId;
+      if (message.event === "onErrorOccurred") loadFailed(tabId, details.error);
+      if (message.event === "onCommitted" || message.event === "onHistoryStateUpdated" || message.event === "onReferenceFragmentUpdated") tabs.get(tabId).committed = true;
       if (message.event === "onCommitted") {
+        tabs.get(tabId).failed = null;
+        tabs.get(tabId).committing?.({});
         tabs.get(tabId).sessions.clear();
         for (const key of focusCache.keys()) if (key.startsWith(`${tabId}:`)) focusCache.delete(key);
         event(tabId, "Page.frameStartedLoading", { frameId: frameId(tabId) });
@@ -413,6 +445,15 @@ export function createEmulator({ callExtension, emit, log }) {
         event(tabId, "Page.navigatedWithinDocument", { frameId: frameId(tabId), url: details.url });
       }
       return;
+    }
+    if (message.type === "tabUpdated" && tabs.has(message.tabId) && webNavigation) {
+      const entry = tabs.get(message.tabId);
+      if (message.change.status === "loading") entry.committed = false;
+      if (message.change.status === "complete" && entry.committed === false) {
+        setTimeout(() => {
+          if (entry.committed === false) loadFailed(message.tabId);
+        }, 300);
+      }
     }
     if (message.type === "tabUpdated" && tabs.has(message.tabId) && message.change.url && message.change.status !== "loading") {
       event(message.tabId, "Page.navigatedWithinDocument", { frameId: frameId(message.tabId), url: message.change.url });

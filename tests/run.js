@@ -1092,11 +1092,13 @@ console.log(JSON.stringify({ error }));`);
     name: "text-strict-csp",
     fixture: "csp-text.html",
     async run(s) {
+      const count = "document.adoptedStyleSheets.length + document.querySelectorAll('style').length";
+      const before = await s.cmd("eval", count);
       const text = await s.cmd("text");
       expect(text.includes("Orders ship within two days."), `text ${show(text)}`);
       expect(!text.includes("decorative-glyph") && !text.includes("Atlantis"), `hidden text leaked: ${show(text)}`);
-      const styles = await s.cmd("eval", "document.adoptedStyleSheets.length + document.querySelectorAll('style').length");
-      expect(String(styles).trim() === "0", `left styles behind: ${show(styles)}`);
+      const styles = await s.cmd("eval", count);
+      expect(String(styles).trim() === String(before).trim(), `left styles behind: ${show(before)} before, ${show(styles)} after`);
     },
   },
   {
