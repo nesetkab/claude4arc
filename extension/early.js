@@ -1,9 +1,173 @@
 (() => {
-  if (innerWidth > 0 || document.visibilityState !== "hidden" || window.__claude4arcEarly) return;
+  if (document.visibilityState !== "hidden" || window.__claude4arcEarly) return;
+  if (window === top && innerWidth > 0) return;
+
+  const disguised = new WeakMap();
+  const closedRoots = new WeakMap();
+  const ours = new WeakSet();
+  const seen = new WeakMap();
+  const wrappers = new WeakMap();
+  const handlerOriginals = new WeakMap();
+  const handlerWrappers = new WeakMap();
+  let trusting = 0;
+  const disguise = (fake, real) => {
+    disguised.set(fake, Function.prototype.toString.call(real));
+    return fake;
+  };
+
+  const trustedView = (event) => {
+    let view = seen.get(event);
+    if (view) return view;
+    const bound = new Map();
+    view = new Proxy(event, {
+      get(target, key) {
+        if (key === "isTrusted") return true;
+        const value = Reflect.get(target, key, target);
+        if (typeof value !== "function" || key === "constructor") return value;
+        if (!bound.has(key)) bound.set(key, value.bind(target));
+        return bound.get(key);
+      },
+      set: (target, key, value) => Reflect.set(target, key, value, target),
+    });
+    seen.set(event, view);
+    return view;
+  };
+
+  const shown = (event) => (typeof event?.isTrusted === "boolean" && !event.isTrusted && (trusting > 0 || ours.has(event)) ? trustedView(event) : event);
+
+  const wrap = (listener) => {
+    if (!listener || (typeof listener !== "function" && typeof listener !== "object")) return listener;
+    let wrapper = wrappers.get(listener);
+    if (!wrapper) {
+      wrapper = function (event) {
+        const view = shown(event);
+        if (typeof listener === "function") return listener.call(this, view);
+        return listener.handleEvent(view);
+      };
+      wrappers.set(listener, wrapper);
+    }
+    return wrapper;
+  };
+
+  const HANDLERS = "click dblclick auxclick contextmenu mousedown mouseup mousemove mouseover mouseout mouseenter mouseleave pointerdown pointerup pointermove pointerover pointerout pointerenter pointerleave pointercancel keydown keyup keypress beforeinput input change submit wheel dragstart drag dragenter dragover dragleave drop dragend paste copy cut focus blur".split(" ");
+
+  const inlineHandlers = (target, type) => {
+    const name = `on${type}`;
+    for (let node = target; node; node = node.parentNode ?? node.host) {
+      if (node.nodeType !== 1 || !node.hasAttribute(name) || !(name in node)) continue;
+      const current = node[name];
+      if (typeof current === "function") node[name] = current;
+    }
+  };
+
+  const trusted = (run) => {
+    trusting += 1;
+    try {
+      return run();
+    } finally {
+      trusting -= 1;
+    }
+  };
+
+  const dispatch = (target, event) => {
+    ours.add(event);
+    inlineHandlers(target, event.type);
+    return EventTarget.prototype.dispatchEvent.call(target, event);
+  };
+
+  const shared = { closedRoot: (host) => closedRoots.get(host) ?? null, dispatch, trusted };
+
+  const patchRealm = (realm) => {
+    const nativeToString = realm.Function.prototype.toString;
+    realm.Function.prototype.toString = disguise(function toString() {
+      return disguised.has(this) ? disguised.get(this) : nativeToString.call(this);
+    }, nativeToString);
+
+    const nativeAttach = realm.Element.prototype.attachShadow;
+    realm.Element.prototype.attachShadow = disguise(function attachShadow(init) {
+      const root = nativeAttach.call(this, init);
+      if (init?.mode === "closed") closedRoots.set(this, root);
+      return root;
+    }, nativeAttach);
+
+    const target = realm.EventTarget.prototype;
+    const nativeAdd = target.addEventListener;
+    const nativeRemove = target.removeEventListener;
+    target.addEventListener = disguise(function addEventListener(type, listener) {
+      return nativeAdd.call(this, type, wrap(listener), arguments[2]);
+    }, nativeAdd);
+    target.removeEventListener = disguise(function removeEventListener(type, listener) {
+      return nativeRemove.call(this, type, wrappers.get(listener) ?? listener, arguments[2]);
+    }, nativeRemove);
+
+    for (const proto of [realm.HTMLElement.prototype, realm.SVGElement.prototype, realm.Document.prototype]) {
+      for (const type of HANDLERS) {
+        const name = `on${type}`;
+        const descriptor = Object.getOwnPropertyDescriptor(proto, name);
+        if (!descriptor?.set || !descriptor.configurable) continue;
+        Object.defineProperty(proto, name, {
+          ...descriptor,
+          get: disguise(function () {
+            const value = descriptor.get.call(this);
+            return handlerOriginals.get(value) ?? value;
+          }, descriptor.get),
+          set: disguise(function (value) {
+            if (typeof value !== "function" || handlerOriginals.has(value)) return descriptor.set.call(this, value);
+            let handler = handlerWrappers.get(value);
+            if (!handler) {
+              handler = function (event) {
+                return value.call(this, shown(event));
+              };
+              handlerOriginals.set(handler, value);
+              handlerWrappers.set(value, handler);
+            }
+            descriptor.set.call(this, handler);
+          }, descriptor.set),
+        });
+      }
+    }
+
+    const frameWindow = (win) => {
+      try {
+        if (win && !Object.hasOwn(win, "__claude4arcEarly")) {
+          patchRealm(win);
+          Object.defineProperty(win, "__claude4arcEarly", { configurable: true, value: shared });
+        }
+      } catch {}
+      return win;
+    };
+    for (const Frame of [realm.HTMLIFrameElement, realm.HTMLFrameElement, realm.HTMLObjectElement]) {
+      const proto = Frame?.prototype;
+      const windowDescriptor = proto && Object.getOwnPropertyDescriptor(proto, "contentWindow");
+      const documentDescriptor = proto && Object.getOwnPropertyDescriptor(proto, "contentDocument");
+      if (windowDescriptor?.get) {
+        Object.defineProperty(proto, "contentWindow", {
+          ...windowDescriptor,
+          get: disguise(function () {
+            return frameWindow(windowDescriptor.get.call(this));
+          }, windowDescriptor.get),
+        });
+      }
+      if (documentDescriptor?.get) {
+        Object.defineProperty(proto, "contentDocument", {
+          ...documentDescriptor,
+          get: disguise(function () {
+            const doc = documentDescriptor.get.call(this);
+            if (doc?.defaultView) frameWindow(doc.defaultView);
+            return doc;
+          }, documentDescriptor.get),
+        });
+      }
+    }
+  };
+
+  patchRealm(window);
 
   const NativeObserver = window.IntersectionObserver;
-  const nativeFrame = window.requestAnimationFrame.bind(window);
-  const nativeCancel = window.cancelAnimationFrame.bind(window);
+  const realFrame = window.requestAnimationFrame;
+  const realCancel = window.cancelAnimationFrame;
+  const nativeFrame = realFrame.bind(window);
+  const nativeCancel = realCancel.bind(window);
   const observers = new Set();
   const frames = new Map();
   let nextFrame = 1;
@@ -120,34 +284,27 @@
     entry.callback(performance.now());
   };
 
+  disguise(IntersectionObserver, NativeObserver);
   window.IntersectionObserver = IntersectionObserver;
-  window.requestAnimationFrame = function requestAnimationFrame(callback) {
+  window.requestAnimationFrame = disguise(function requestAnimationFrame(callback) {
     const id = nextFrame++;
     const entry = { callback, frame: nativeFrame(() => runFrame(id)), timer: null };
     if (size) entry.timer = setTimeout(() => runFrame(id), 16);
     frames.set(id, entry);
     return id;
-  };
-  window.cancelAnimationFrame = function cancelAnimationFrame(id) {
+  }, realFrame);
+  window.cancelAnimationFrame = disguise(function cancelAnimationFrame(id) {
     const entry = frames.get(id);
     if (!entry) return nativeCancel(id);
     frames.delete(id);
     nativeCancel(entry.frame);
     clearTimeout(entry.timer);
-  };
-
-  const closedRoots = new WeakMap();
-  const nativeAttach = Element.prototype.attachShadow;
-  Element.prototype.attachShadow = function attachShadow(init) {
-    const root = nativeAttach.call(this, init);
-    if (init?.mode === "closed") closedRoots.set(this, root);
-    return root;
-  };
+  }, realCancel);
 
   Object.defineProperty(window, "__claude4arcEarly", {
     configurable: true,
     value: {
-      closedRoot: (host) => closedRoots.get(host) ?? null,
+      ...shared,
       virtual(width, height) {
         if (size) return;
         size = { width, height };

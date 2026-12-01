@@ -1283,6 +1283,14 @@ try {
     },
   },
   {
+    name: "eval-statements",
+    fixture: "index.html",
+    async run(s) {
+      const out = await s.cmd("eval", "const a = 2; const b = 3; a * b");
+      expect(out === "6", `eval said ${show(out)}`);
+    },
+  },
+  {
     name: "hidden-copy-inside-visible-match",
     fixture: "notices.html",
     async run(s) {

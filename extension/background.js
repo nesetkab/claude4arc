@@ -35,11 +35,16 @@ const debuggee = (target) => (typeof target === "number" ? { tabId: target } : t
 
 const hasDebugger = typeof chrome.debugger?.attach === "function" && /\[native code\]/.test(String(chrome.debugger.attach));
 
+let earlyState = "off";
+
 async function registerEarly() {
   if (hasDebugger || !chrome.scripting?.registerContentScripts) return;
-  const script = { id: "claude4arc-early", matches: ["<all_urls>"], js: ["early.js"], runAt: "document_start", world: "MAIN" };
+  const script = { id: "claude4arc-early", matches: ["<all_urls>"], js: ["early.js"], runAt: "document_start", world: "MAIN", allFrames: true };
   await chrome.scripting.unregisterContentScripts({ ids: [script.id] }).catch(() => {});
-  await chrome.scripting.registerContentScripts([script]).catch(() => {});
+  earlyState = await chrome.scripting.registerContentScripts([script]).then(
+    () => "on",
+    (error) => `failed: ${error.message}`,
+  );
 }
 
 function inlined(source) {
@@ -49,7 +54,13 @@ function inlined(source) {
 }
 
 function evaluated(source) {
-  return (0, eval)(source)();
+  let run;
+  try {
+    run = (0, eval)(source);
+  } catch (error) {
+    return { claude4arcError: `${error?.name ?? "Error"}: ${error?.message ?? error}` };
+  }
+  return run();
 }
 
 async function runInPage(target, source, world = "MAIN") {
@@ -61,6 +72,7 @@ async function runInPage(target, source, world = "MAIN") {
     if (!/SyntaxError|parse|Unexpected/i.test(String(error?.message))) throw error;
   }
   const [first] = await chrome.scripting.executeScript({ ...details, func: evaluated, args: [source] });
+  if (first?.result?.claude4arcError) throw new Error(first.result.claude4arcError);
   return first?.result ?? null;
 }
 
@@ -91,6 +103,7 @@ const handlers = {
     url: chrome.runtime.getURL(""),
     userAgent: navigator.userAgent,
     debugger: hasDebugger,
+    early: earlyState,
     features: ["sessions", "reload", "guard", "downloads", "sweep-once", "page-run"],
   }),
   "guard.enable": async (tabId) => {

@@ -124,10 +124,22 @@ export function pageRuntime() {
     ...extra,
   });
 
+  const earlyOf = (target) => (target?.defaultView ?? target?.ownerDocument?.defaultView ?? window).__claude4arcEarly;
+
+  const send = (target, event) => {
+    const early = earlyOf(target);
+    return early?.dispatch ? early.dispatch(target, event) : target.dispatchEvent(event);
+  };
+
+  const trusted = (target, run) => {
+    const early = earlyOf(target);
+    return early?.trusted ? early.trusted(run) : run();
+  };
+
   const fire = (target, Type, type, init) => {
     const view = target.ownerDocument?.defaultView ?? window;
     const Ctor = view[Type] ?? window[Type] ?? view.Event;
-    return target.dispatchEvent(new Ctor(type, init));
+    return send(target, new Ctor(type, init));
   };
 
   const firePointer = (target, type, spot, params, extra = {}) => {
@@ -195,7 +207,7 @@ export function pageRuntime() {
       event = new view.MouseEvent(type, init);
       Object.defineProperty(event, "dataTransfer", { value: dataTransfer });
     }
-    return target.dispatchEvent(event);
+    return send(target, event);
   };
 
   const hoverTo = (spot, params) => {
@@ -268,7 +280,7 @@ export function pageRuntime() {
         const focusable = focusTarget(target);
         const active = deepActive();
         if (focusable && focusable !== active) {
-          focusable.focus({ preventScroll: true });
+          trusted(focusable, () => focusable.focus({ preventScroll: true }));
           placeCaret(focusable, spot);
         } else if (focusable && focusable.isContentEditable) {
           placeCaret(focusable, spot);
@@ -348,7 +360,7 @@ export function pageRuntime() {
     const before = element.isContentEditable ? element.innerHTML : element.value;
     let done = false;
     try {
-      done = doc.execCommand("insertText", false, text);
+      done = trusted(element, () => doc.execCommand("insertText", false, text));
     } catch {}
     const after = element.isContentEditable ? element.innerHTML : element.value;
     if (done && after !== before) return true;
@@ -361,12 +373,12 @@ export function pageRuntime() {
     } catch {}
     const value = element.value.slice(0, start) + text + element.value.slice(end);
     const view = doc.defaultView;
-    if (!element.dispatchEvent(new view.InputEvent("beforeinput", { bubbles: true, cancelable: true, composed: true, inputType: "insertText", data: text }))) return true;
+    if (!send(element, new view.InputEvent("beforeinput", { bubbles: true, cancelable: true, composed: true, inputType: "insertText", data: text }))) return true;
     nativeSetter(element).call(element, value);
     try {
       element.setSelectionRange(start + text.length, start + text.length);
     } catch {}
-    element.dispatchEvent(new view.InputEvent("input", { bubbles: true, composed: true, inputType: "insertText", data: text }));
+    send(element, new view.InputEvent("input", { bubbles: true, composed: true, inputType: "insertText", data: text }));
     return true;
   };
 
@@ -374,7 +386,7 @@ export function pageRuntime() {
     const doc = element.ownerDocument;
     const exec = (name) => {
       try {
-        return doc.execCommand(name, false);
+        return trusted(element, () => doc.execCommand(name, false));
       } catch {
         return false;
       }
@@ -433,7 +445,7 @@ export function pageRuntime() {
     if (!list.length) return;
     const index = list.indexOf(element);
     const next = index < 0 ? list[backward ? list.length - 1 : 0] : list[(index + (backward ? -1 : 1) + list.length) % list.length];
-    next.focus();
+    trusted(next, () => next.focus());
     if (isTextField(next)) {
       try {
         next.select();
@@ -446,10 +458,10 @@ export function pageRuntime() {
     if (!form) return;
     const button = [...form.elements].find((item) => (item.tagName === "BUTTON" && (item.type || "submit") === "submit") || (item.tagName === "INPUT" && (item.type === "submit" || item.type === "image")));
     if (button) {
-      if (!button.disabled) button.click();
+      if (!button.disabled) trusted(button, () => button.click());
       return;
     }
-    if (typeof form.requestSubmit === "function") form.requestSubmit();
+    if (typeof form.requestSubmit === "function") trusted(form, () => form.requestSubmit());
     else form.submit();
   };
 
@@ -466,7 +478,7 @@ export function pageRuntime() {
     const doc = element.ownerDocument;
     const exec = (name, value) => {
       try {
-        return doc.execCommand(name, false, value);
+        return trusted(element, () => doc.execCommand(name, false, value));
       } catch {
         return false;
       }
@@ -476,7 +488,7 @@ export function pageRuntime() {
         if (element.tagName === "TEXTAREA") return insertText("\n");
         if (element.isContentEditable) return exec(mask & 8 ? "insertLineBreak" : "insertParagraph");
         if (element.tagName === "INPUT") return submitImplicitly(element);
-        if (element.tagName === "A" || element.tagName === "BUTTON" || element.tagName === "SUMMARY" || element.getAttribute("role") === "button" || element.getAttribute("role") === "link") return element.click();
+        if (element.tagName === "A" || element.tagName === "BUTTON" || element.tagName === "SUMMARY" || element.getAttribute("role") === "button" || element.getAttribute("role") === "link") return trusted(element, () => element.click());
         return;
       case "Tab":
         return moveFocus(element, Boolean(mask & 8));
@@ -509,7 +521,7 @@ export function pageRuntime() {
       case " ":
         if (textField || element.isContentEditable) return;
         if (element.tagName === "BUTTON" || (element.tagName === "INPUT" && /^(checkbox|radio|button|submit|reset)$/i.test(element.type)) || element.getAttribute("role") === "button" || element.getAttribute("role") === "checkbox") {
-          element.click();
+          trusted(element, () => element.click());
           return;
         }
         return scrollFrom(element, 0, (mask & 8 ? -1 : 1) * Math.round(innerHeight * 0.85));
@@ -570,7 +582,7 @@ export function pageRuntime() {
         Object.defineProperty(event, name, { get: () => value });
       } catch {}
     }
-    return element.dispatchEvent(event);
+    return send(element, event);
   };
 
   const key = (params) => {
@@ -606,7 +618,7 @@ export function pageRuntime() {
       event = new view.Event("paste", { bubbles: true, cancelable: true, composed: true });
     }
     if (!event.clipboardData) Object.defineProperty(event, "clipboardData", { value: data });
-    if (element.dispatchEvent(event)) insertText(text);
+    if (send(element, event)) insertText(text);
   };
 
   const layout = () => {
@@ -644,8 +656,8 @@ export function pageRuntime() {
       data.items.add(new view.File([bytes], file.name, { type: file.type, lastModified: file.lastModified }));
     }
     input.files = data.files;
-    input.dispatchEvent(new view.Event("input", { bubbles: true, composed: true }));
-    input.dispatchEvent(new view.Event("change", { bubbles: true }));
+    send(input, new view.Event("input", { bubbles: true, composed: true }));
+    send(input, new view.Event("change", { bubbles: true }));
     return true;
   };
 
