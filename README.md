@@ -148,7 +148,7 @@ Brave, and Edge use the same extension APIs, but have not been tested yet.
 
 ## Search
 
-[Search](https://search.officecommun.com) runs on WebKit and does not give
+Search (by Office Commun) runs on WebKit and does not give
 extensions the debugger, so claude4arc drives it differently:
 
 - Clicks and keys are synthetic events, so sites that check
