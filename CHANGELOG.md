@@ -32,6 +32,14 @@
   `eval`.
 - Search: fade-in menus and dialogs appear in snapshots and screenshots, and
   hidden-tab screenshots keep same-site images that need your login.
+- Search: pages that wait for an animation or transition to end (Shoelace,
+  Headless UI and similar) finish opening and closing in background tabs.
+- Search: pop-up panels inside web components lay out at full size, and
+  clicks on web components are no longer reported as covered by their own
+  parts.
+- Search: buttons pinned to a page corner are clickable.
+- Search: hidden-tab screenshots keep CSS-variable fonts and borders, inline
+  SVG icons, and custom elements that pages hide until they load.
 - Search: `reload` on a frozen page takes about 3 s instead of 30 s.
 - Search: a page that fails to load gives a clear error, and pop-ups Claude
   opens from your tabs remember which tab opened them.
