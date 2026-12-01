@@ -166,7 +166,8 @@ extensions the debugger, so claude4arc drives it differently:
   instead of timing out.
 - Search gives the unpacked extension its own id. Run
   `claude4arc install --extension-id <id>` with the id Search shows.
-- Search cannot stop a frozen script, so `reload` waits for it to finish.
+- Search cannot stop a frozen script, so `reload` on a frozen Claude tab
+  swaps in a fresh tab at the same address.
 - Sign-in pop-ups that report back with `window.opener` do not reach the page
   that opened them.
 

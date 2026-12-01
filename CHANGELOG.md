@@ -32,6 +32,7 @@
   `eval`.
 - Search: fade-in menus and dialogs appear in snapshots and screenshots, and
   hidden-tab screenshots keep same-site images that need your login.
+- Search: `reload` on a frozen page takes about 3 s instead of 30 s.
 - Search: a page that fails to load gives a clear error, and pop-ups Claude
   opens from your tabs remember which tab opened them.
 - `close p1` closes p1. It used to ignore the label and close the current
