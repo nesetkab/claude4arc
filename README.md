@@ -139,9 +139,34 @@ set `CLAUDE4ARC_BROWSER`:
 CLAUDE4ARC_BROWSER=chrome claude4arc new https://example.com
 ```
 
+`claude4arc prefer search` makes one browser the default while several are
+open; `claude4arc prefer none` clears it.
+
 A task stays in the browser where it started. `claude4arc status` lists the
 connected browsers. The test suite passes in Arc and Chromium. Dia, Chrome,
 Brave, and Edge use the same extension APIs, but have not been tested yet.
+
+## Search
+
+[Search](https://search.officecommun.com) runs on WebKit and does not give
+extensions the debugger, so claude4arc drives it differently:
+
+- Clicks and keys are synthetic events, so sites that check
+  `event.isTrusted` ignore them.
+- Background tabs have no size in Search. claude4arc gives each Claude tab a
+  1440×960 stand-in window: it rewrites the page's screen-size CSS, pinned
+  elements, hover styles, lazy loading, and scrolling to match.
+- A screenshot of a hidden tab is a copy of the page rendered in an invisible
+  WebKit view, without your cookies, so private images can be missing.
+- Search gives the unpacked extension its own id. Run
+  `claude4arc install --extension-id <id>` with the id Search shows.
+- Search cannot stop a frozen script, so `reload` waits for it to finish.
+- Sign-in pop-ups that report back with `window.opener` do not reach the page
+  that opened them.
+
+Load the extension from Settings › Extensions › Load Unpacked. After changing
+`extension/`, use "Reload from its folder" there; `reload-extension` does not
+pick up new files.
 
 ## How it works
 

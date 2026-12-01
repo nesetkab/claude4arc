@@ -4,6 +4,11 @@
 
 ### Added
 
+- Search support. Search has no extension debugger, so the bridge drives its
+  tabs with in-page events, gives hidden tabs a stand-in window size, and
+  takes hidden-tab screenshots from an invisible WebKit copy of the page.
+- `claude4arc prefer <browser>` picks the browser to use first when several
+  are open.
 - `claude4arc adopt [tabId]` starts a task from one of your tabs without
   opening a blank one first.
 - `batch --keep` gives each line its own tab and leaves them open. Each
@@ -16,6 +21,8 @@
 
 ### Fixed
 
+- A step that gave up on a frozen page now exits right away instead of about
+  30 s later.
 - `close p1` closes p1. It used to ignore the label and close the current
   page. On a tab you adopted, `close` releases it instead of closing it.
 - `finish` leaves open a Claude tab you are looking at.

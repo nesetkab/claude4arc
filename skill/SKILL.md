@@ -6,8 +6,10 @@ description: Control the user's real Arc browser (their logged-in sessions, cook
 # claude4arc
 
 Drives the user's own Arc (real profile, trusted input) in background tabs, so
-the user is not interrupted. Set `CLAUDE4ARC_BROWSER=dia` (or `chrome`,
-`brave`, `edge`, `chromium`) only when the user names another browser. If a
+the user is not interrupted. Set `CLAUDE4ARC_BROWSER=dia` (or `search`,
+`chrome`, `brave`, `edge`, `chromium`) only when the user names another
+browser. In Search, input is synthetic: if a site ignores a click or key, say
+so instead of retrying. If a
 command fails with "bridge is not running", run `claude4arc doctor` and relay
 its output.
 

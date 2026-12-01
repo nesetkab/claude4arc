@@ -13,7 +13,7 @@ import { pruneScreenshots, pruneTempFiles } from "../lib/housekeeping.js";
 import { normalizePattern, readBlocklist, writeBlocklist, CONFIG_PATH } from "../lib/blocklist.js";
 import { readConfig, updateConfig } from "../lib/config.js";
 import { ROOT, STATE_DIR, LOG_PATH, HOST_NAME, EXTENSION_ID } from "../lib/paths.js";
-import { platformBrowsers, installedBrowsers, runningBrowsers, hostManifestDirs, socketCandidates, browserOfSocket } from "../lib/browsers.js";
+import { platformBrowsers, installedBrowsers, runningBrowsers, hostManifestDirs, socketCandidates, browserOfSocket, browserByKey } from "../lib/browsers.js";
 import { NODE_PATHS, nodeFallbacks, versionedNodePath, stableNode, launcherScript } from "../lib/util.js";
 
 const manifestPathIn = (dir) => path.join(dir, `${HOST_NAME}.json`);
@@ -39,6 +39,7 @@ Usage:
   claude4arc block <site...>   Never let Claude open or act on these sites (chase.com, mail.google.com/mail)
   claude4arc unblock <site...> Remove sites from the blocklist
   claude4arc blocked           List blocked sites
+  claude4arc prefer [browser]  Use this browser first when several are open (search, arc, dia, chrome, ...); "none" clears it
   claude4arc tabs              List open Arc tabs
   claude4arc doctor            Diagnose installation problems
   claude4arc reload-extension  Reload the Arc extension after changing extension/
@@ -390,6 +391,21 @@ async function main() {
       for (const pattern of patterns) command === "block" ? current.add(pattern) : current.delete(pattern);
       const list = writeBlocklist([...current]);
       console.log(list.length ? `Blocked sites (${CONFIG_PATH}):\n  ${list.join("\n  ")}` : "The blocklist is empty.");
+      break;
+    }
+    case "prefer": {
+      if (!rest[0]) {
+        console.log(readConfig().browser ? `Preferred browser: ${browserByKey(readConfig().browser).name}` : "No preferred browser. Claude uses Arc first, then the others.");
+        break;
+      }
+      if (rest[0] === "none") {
+        updateConfig({ browser: undefined });
+        console.log("Cleared the preferred browser.");
+        break;
+      }
+      const chosen = browserByKey(rest[0]);
+      updateConfig({ browser: chosen.key });
+      console.log(`Claude now uses ${chosen.name} first when several browsers are open.`);
       break;
     }
     case "blocked": {
