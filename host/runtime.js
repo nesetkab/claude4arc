@@ -52,14 +52,43 @@ export function pageRuntime() {
 
   const catchUp = () => {
     if (document.visibilityState !== "hidden" || typeof document.getAnimations !== "function") return;
-    for (const animation of document.getAnimations()) {
+    try {
+      window.__claude4arcViewport?.refresh?.();
+    } catch {}
+    const roots = [document];
+    for (let index = 0; index < roots.length; index++) {
+      for (const element of roots[index].querySelectorAll("*")) {
+        const shadow = element.shadowRoot ?? window.__claude4arcEarly?.closedRoot?.(element);
+        if (shadow) roots.push(shadow);
+      }
+    }
+    const animations = new Set(roots.flatMap((root) => root.getAnimations?.() ?? []));
+    for (const animation of animations) {
       if (animation.playState !== "running" || (animation.timeline && animation.timeline !== document.timeline)) continue;
       const end = animation.effect?.getComputedTiming?.().endTime;
       if (typeof end !== "number" || !Number.isFinite(end)) continue;
       try {
         animation.finish();
-      } catch {}
+      } catch {
+        continue;
+      }
+      finished(animation, end / 1000);
     }
+  };
+
+  const finished = (animation, elapsedTime) => {
+    const target = animation.effect?.target;
+    const pseudoElement = animation.effect?.pseudoElement ?? "";
+    const view = target?.ownerDocument?.defaultView ?? window;
+    try {
+      if (typeof view.CSSAnimation === "function" && animation instanceof view.CSSAnimation) {
+        if (target) send(target, new view.AnimationEvent("animationend", { bubbles: true, animationName: animation.animationName, elapsedTime, pseudoElement }));
+      } else if (typeof view.CSSTransition === "function" && animation instanceof view.CSSTransition) {
+        if (target) send(target, new view.TransitionEvent("transitionend", { bubbles: true, propertyName: animation.transitionProperty, elapsedTime, pseudoElement }));
+      } else {
+        send(animation, new view.AnimationPlaybackEvent("finish", { currentTime: animation.currentTime, timelineTime: document.timeline?.currentTime ?? null }));
+      }
+    } catch {}
   };
 
   const fail = (error) => {

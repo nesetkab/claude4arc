@@ -7,6 +7,27 @@ import { promisify } from "node:util";
 const run = promisify(execFile);
 
 export function serializePage() {
+  const mirrorSetup = () => {
+    const roots = [document];
+    const names = new Set();
+    for (let index = 0; index < roots.length; index++) {
+      for (const element of roots[index].querySelectorAll("*")) {
+        if (element.localName.includes("-")) names.add(element.localName);
+        if (element.shadowRoot) roots.push(element.shadowRoot);
+      }
+    }
+    for (const name of names) {
+      try {
+        if (!customElements.get(name)) customElements.define(name, class extends HTMLElement {});
+      } catch {}
+    }
+    for (const element of document.querySelectorAll("[data-claude4arc-scroll]")) {
+      const [x, y] = element.getAttribute("data-claude4arc-scroll").split(",").map(Number);
+      element.scrollLeft = x;
+      element.scrollTop = y;
+    }
+  };
+
   const absolute = (text, base) =>
     text.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^'")\s]+))\s*\)/g, (whole, double, single, bare) => {
       const url = double ?? single ?? bare;
@@ -18,6 +39,10 @@ export function serializePage() {
       }
     });
 
+  const DAMAGED = /[{;]\s*[\w-]+:\s*;/;
+
+  const quote = (value) => value.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+
   const sheetText = (sheet) => {
     let rules;
     try {
@@ -26,18 +51,24 @@ export function serializePage() {
       return null;
     }
     const base = sheet.href ?? location.href;
+    const texts = [...rules].map((rule) => rule.cssText);
     const media = sheet.media?.mediaText;
-    const body = [...rules].map((rule) => absolute(rule.cssText, base)).join("\n");
-    return media && media !== "all" ? `@media ${media} {\n${body}\n}` : body;
+    const wrap = (body) => (media && media !== "all" ? `@media ${media} {\n${body}\n}` : body);
+    if (texts.some((text) => DAMAGED.test(text))) {
+      if (sheet.href) return { href: sheet.href, media };
+      const raw = sheet.ownerNode?.textContent;
+      if (raw?.trim()) return wrap(absolute(raw, location.href));
+    }
+    return wrap(texts.map((text) => absolute(text, base)).join("\n"));
   };
 
   const styleTags = (sheets) => {
     const out = [];
     for (const sheet of sheets) {
       if (sheet.disabled) continue;
-      const text = sheetText(sheet);
-      if (text !== null) out.push(`<style>${text.replace(/<\/style/gi, "<\\/style")}</style>`);
-      else if (sheet.href) out.push(`<link rel="stylesheet" href="${sheet.href.replace(/"/g, "&quot;")}">`);
+      const text = sheetText(sheet) ?? (sheet.href ? { href: sheet.href, media: sheet.media?.mediaText } : null);
+      if (typeof text === "string") out.push(`<style>${text.replace(/<\/style/gi, "<\\/style")}</style>`);
+      else if (text) out.push(`<link rel="stylesheet" href="${quote(text.href)}"${text.media && text.media !== "all" ? ` media="${quote(text.media)}"` : ""}>`);
     }
     return out.join("");
   };
@@ -101,6 +132,10 @@ export function serializePage() {
     } else if (tag === "VIDEO" && original.poster) {
       copy.setAttribute("poster", original.poster);
     }
+    if (original.getAnimations?.().length) {
+      const style = getComputedStyle(original);
+      for (const name of ["opacity", "transform", "translate", "scale", "rotate", "visibility", "clip-path"]) copy.style?.setProperty(name, style.getPropertyValue(name), "important");
+    }
     if (original.scrollTop || original.scrollLeft) {
       copy.setAttribute("data-claude4arc-scroll", `${original.scrollLeft},${original.scrollTop}`);
     }
@@ -154,7 +189,7 @@ export function serializePage() {
   still.textContent = "*, *::before, *::after { animation-duration: 0s !important; animation-delay: 0s !important; transition-duration: 0s !important; transition-delay: 0s !important; }";
   head.append(still);
   const restore = document.createElement("script");
-  restore.textContent = "for (const element of document.querySelectorAll('[data-claude4arc-scroll]')) { const [x, y] = element.getAttribute('data-claude4arc-scroll').split(',').map(Number); element.scrollLeft = x; element.scrollTop = y; }";
+  restore.textContent = `(${mirrorSetup})();`;
   clone.querySelector("body")?.append(restore);
   const root = document.scrollingElement ?? document.documentElement;
   return {

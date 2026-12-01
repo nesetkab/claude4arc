@@ -177,7 +177,16 @@ export function virtualViewport(width, height) {
     visit(scope);
     for (const entry of found) entry.stack = stackOf(entry.element);
     found.sort((a, b) => b.stack - a.stack || b.order - a.order);
-    return found.map((entry) => entry.element);
+    const seen = new Set();
+    const out = [];
+    for (const { element } of found) {
+      let node = element;
+      while (node.getRootNode() !== scope && node.getRootNode().host) node = node.getRootNode().host;
+      if (node.getRootNode() !== scope || seen.has(node)) continue;
+      seen.add(node);
+      out.push(node);
+    }
+    return out;
   };
 
   for (const proto of [Document.prototype, ShadowRoot.prototype]) {
@@ -422,18 +431,29 @@ export function virtualViewport(width, height) {
 
   const onRoot = (element) => {
     if (element.offsetParent !== document.body) return false;
-    for (let node = element.parentElement; node && node !== document.documentElement; node = node.parentElement) {
+    for (let node = element.parentElement ?? element.getRootNode().host; node && node !== document.documentElement; node = node.parentElement ?? node.getRootNode().host) {
       const style = getComputedStyle(node);
       if (style.position !== "static" || style.transform !== "none" || style.filter !== "none" || style.perspective !== "none" || /paint|layout|strict|content/.test(style.contain)) return false;
     }
     return true;
   };
 
+  const shadowRoots = () => {
+    const roots = [document];
+    for (let index = 0; index < roots.length; index++) {
+      for (const element of roots[index].querySelectorAll("*")) {
+        const shadow = element.shadowRoot ?? window.__claude4arcEarly?.closedRoot?.(element);
+        if (shadow) roots.push(shadow);
+      }
+    }
+    return roots;
+  };
+
   let tagged = 0;
   const tagFixed = () => {
     if (Date.now() - tagged < 250) return;
     tagged = Date.now();
-    for (const element of document.querySelectorAll("body *")) {
+    for (const element of shadowRoots().flatMap((root) => [...root.querySelectorAll(root === document ? "body *" : "*")])) {
       if (element === probe) continue;
       const position = getComputedStyle(element).position;
       const fixed = position === "fixed" || (position === "absolute" && onRoot(element));
@@ -467,11 +487,15 @@ export function virtualViewport(width, height) {
     } catch {}
   };
 
+  let watch = () => {};
+
   const fixAll = () => {
-    for (const sheet of document.styleSheets) fixSheet(sheet);
+    for (const root of shadowRoots()) {
+      watch(root);
+      for (const sheet of [...(root.styleSheets ?? []), ...(root.adoptedStyleSheets ?? [])]) fixSheet(sheet);
+    }
     tagFixed();
     patchFrames();
-    for (const host of document.querySelectorAll("*")) if (host.shadowRoot) for (const sheet of host.shadowRoot.styleSheets ?? []) fixSheet(sheet);
   };
 
   let queued = false;
@@ -483,16 +507,22 @@ export function virtualViewport(width, height) {
       fixAll();
     }, 50);
   };
-  probe.addEventListener("load", queue);
-  fixAll();
-  new MutationObserver((records) => {
+  const observer = new MutationObserver((records) => {
     if (records.every((record) => record.type === "attributes" && record.attributeName?.startsWith("data-claude4arc"))) return;
     queue();
-  }).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style"] });
+  });
+  const watched = new WeakSet();
+  watch = (root) => {
+    if (watched.has(root)) return;
+    watched.add(root);
+    observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style", "open"] });
+  };
+  probe.addEventListener("load", queue);
+  fixAll();
   addEventListener("load", queue);
   document.addEventListener("load", queue, true);
 
-  Object.defineProperty(window, "__claude4arcViewport", { value: { size }, configurable: true });
+  Object.defineProperty(window, "__claude4arcViewport", { value: { size, refresh: fixAll }, configurable: true });
   dispatchEvent(new Event("resize"));
   return size;
 }
