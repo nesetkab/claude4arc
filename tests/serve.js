@@ -80,6 +80,12 @@ async function handle(request, response) {
     response.end(`claude4arc download test ${name}\n`);
     return;
   }
+  if (url.pathname === "/private.svg") {
+    const allowed = /(?:^|;\s*)claude4arc-auth=1(?:;|$)/.test(request.headers.cookie ?? "");
+    response.writeHead(allowed ? 200 : 403, { ...headers, "content-type": allowed ? TYPES[".svg"] : "text/plain" });
+    response.end(allowed ? '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"><rect width="400" height="300" fill="#e00000"/></svg>' : "forbidden");
+    return;
+  }
   if (url.pathname === "/echo") {
     const fields =
       request.method === "POST"

@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Private image</title>
+<style>body { margin: 0; } img { display: block; width: 400px; height: 300px; }</style>
+</head>
+<body>
+<div id="slot"></div>
+<pre id="result"></pre>
+<script>
+  document.cookie = "claude4arc-auth=1; path=/";
+  const image = new Image();
+  image.alt = "Private";
+  image.onload = () => { document.getElementById("result").textContent = JSON.stringify({ loaded: true }); };
+  image.onerror = () => { document.getElementById("result").textContent = JSON.stringify({ loaded: false }); };
+  image.src = "/private.svg";
+  document.getElementById("slot").append(image);
+</script>
+</body>
+</html>

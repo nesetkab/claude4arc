@@ -1,5 +1,8 @@
 #!/usr/bin/env node
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { startServer, PORTS } from "./serve.js";
@@ -1285,6 +1288,23 @@ try {
     },
   },
   {
+    name: "screenshot-private-image",
+    fixture: "private-image.html",
+    async run(s) {
+      await s.cmd("wait", "css=#result:not(:empty)");
+      expect((await s.result())?.loaded, `image did not load: ${show(await s.result())}`);
+      const file = path.join(os.tmpdir(), `claude4arc-private-${Date.now()}.png`);
+      try {
+        await s.cmd("shot", file);
+        const width = Number(await s.cmd("eval", "innerWidth"));
+        const [red, green, blue] = pngPixel(file, 200, 150, width);
+        expect(red > 180 && green < 60 && blue < 60, `pixel ${show([red, green, blue])}`);
+      } finally {
+        fs.rmSync(file, { force: true });
+      }
+    },
+  },
+  {
     name: "eval-statements",
     fixture: "index.html",
     async run(s) {
@@ -1387,6 +1407,44 @@ async function isServing(port) {
   } catch {
     return false;
   }
+}
+
+function pngPixel(file, cssX, cssY, cssWidth) {
+  const data = fs.readFileSync(file);
+  const chunks = [];
+  let header = null;
+  for (let offset = 8; offset < data.length; ) {
+    const length = data.readUInt32BE(offset);
+    const type = data.toString("ascii", offset + 4, offset + 8);
+    const body = data.subarray(offset + 8, offset + 8 + length);
+    if (type === "IHDR") header = { width: body.readUInt32BE(0), height: body.readUInt32BE(4), depth: body[8], color: body[9] };
+    if (type === "IDAT") chunks.push(body);
+    offset += 12 + length;
+  }
+  const channels = { 0: 1, 2: 3, 4: 2, 6: 4 }[header.color];
+  if (header.depth !== 8 || !channels) throw new Error(`unsupported png ${JSON.stringify(header)}`);
+  const scale = header.width / cssWidth;
+  const x = Math.round(cssX * scale);
+  const y = Math.round(cssY * scale);
+  const raw = zlib.inflateSync(Buffer.concat(chunks));
+  const stride = header.width * channels;
+  let previous = Buffer.alloc(stride);
+  for (let row = 0; row <= y; row++) {
+    const start = row * (stride + 1);
+    const filter = raw[start];
+    const line = Buffer.from(raw.subarray(start + 1, start + 1 + stride));
+    for (let index = 0; index < stride; index++) {
+      const left = index >= channels ? line[index - channels] : 0;
+      const up = previous[index];
+      const corner = index >= channels ? previous[index - channels] : 0;
+      const guess = left + up - corner;
+      const near = Math.abs(guess - left) <= Math.abs(guess - up) && Math.abs(guess - left) <= Math.abs(guess - corner) ? left : Math.abs(guess - up) <= Math.abs(guess - corner) ? up : corner;
+      const add = [0, left, up, (left + up) >> 1, near][filter];
+      line[index] = (line[index] + add) & 255;
+    }
+    previous = line;
+  }
+  return [...previous.subarray(x * channels, x * channels + 3)];
 }
 
 function oneLine(text, width) {

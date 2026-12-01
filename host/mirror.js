@@ -41,6 +41,27 @@ export function serializePage() {
     return out.join("");
   };
 
+  let inlineBudget = 8_000_000;
+
+  const inlineImage = (image) => {
+    const width = image.naturalWidth;
+    const height = image.naturalHeight;
+    if (!image.complete || !width || !height || width * height > 4_000_000 || inlineBudget <= 0) return null;
+    try {
+      if (new URL(image.currentSrc).origin !== location.origin) return null;
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      canvas.getContext("2d").drawImage(image, 0, 0);
+      const data = canvas.toDataURL("image/png");
+      if (data.length > inlineBudget) return null;
+      inlineBudget -= data.length;
+      return data;
+    } catch {
+      return null;
+    }
+  };
+
   const copyState = (original, copy) => {
     const tag = original.tagName;
     if (tag === "INPUT") {
@@ -73,7 +94,7 @@ export function serializePage() {
         copy.replaceWith(image);
       } catch {}
     } else if (tag === "IMG" && original.currentSrc) {
-      copy.setAttribute("src", original.currentSrc);
+      copy.setAttribute("src", inlineImage(original) ?? original.currentSrc);
       copy.removeAttribute("srcset");
       copy.removeAttribute("loading");
     } else if (tag === "VIDEO" && original.poster) {
