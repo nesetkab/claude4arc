@@ -136,9 +136,18 @@
     clearTimeout(entry.timer);
   };
 
+  const closedRoots = new WeakMap();
+  const nativeAttach = Element.prototype.attachShadow;
+  Element.prototype.attachShadow = function attachShadow(init) {
+    const root = nativeAttach.call(this, init);
+    if (init?.mode === "closed") closedRoots.set(this, root);
+    return root;
+  };
+
   Object.defineProperty(window, "__claude4arcEarly", {
     configurable: true,
     value: {
+      closedRoot: (host) => closedRoots.get(host) ?? null,
       virtual(width, height) {
         if (size) return;
         size = { width, height };

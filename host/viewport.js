@@ -102,6 +102,47 @@ export function virtualViewport(width, height) {
     };
   }
 
+  const topElement = (view) => {
+    let element = null;
+    try {
+      for (let current = view; current && current !== window; current = current.parent) element = current.frameElement;
+    } catch {
+      return null;
+    }
+    return element;
+  };
+
+  const patchFrame = (view) => {
+    try {
+      if (!view || view === window || view.__claude4arcFramePatched) return;
+      Object.defineProperty(view, "__claude4arcFramePatched", { value: true });
+      const keep = (method) =>
+        function (...args) {
+          const left = scrollX;
+          const top = scrollY;
+          const result = method.apply(this, args);
+          nativeScrollTo({ left, top, behavior: "instant" });
+          const owner = topElement(view);
+          if (owner && !args[0]?.preventScroll) reveal(owner);
+          return result;
+        };
+      view.Element.prototype.scrollIntoView = keep(view.Element.prototype.scrollIntoView);
+      for (const proto of [view.HTMLElement.prototype, view.SVGElement.prototype]) proto.focus = keep(proto.focus);
+    } catch {}
+  };
+
+  const patchFrames = (root = document) => {
+    for (const frame of root.querySelectorAll("iframe, frame")) {
+      let inner = null;
+      try {
+        inner = frame.contentDocument;
+      } catch {}
+      if (!inner) continue;
+      patchFrame(frame.contentWindow);
+      patchFrames(inner);
+    }
+  };
+
   const stackOf = (element) => {
     let z = 0;
     let fixed = false;
@@ -128,7 +169,8 @@ export function virtualViewport(width, height) {
         const box = element.getBoundingClientRect();
         const inside = box.width > 0 && box.height > 0 && x >= box.left && x < box.right && y >= box.top && y < box.bottom;
         if (inside && visible(element)) found.push({ element, order, depth: found.length });
-        if (element.shadowRoot && inside) visit(element.shadowRoot);
+        const shadow = element.shadowRoot ?? window.__claude4arcEarly?.closedRoot?.(element);
+        if (shadow && inside) visit(shadow);
         visit(element);
       }
     };
@@ -418,6 +460,7 @@ export function virtualViewport(width, height) {
   const fixAll = () => {
     for (const sheet of document.styleSheets) fixSheet(sheet);
     tagFixed();
+    patchFrames();
     for (const host of document.querySelectorAll("*")) if (host.shadowRoot) for (const sheet of host.shadowRoot.styleSheets ?? []) fixSheet(sheet);
   };
 

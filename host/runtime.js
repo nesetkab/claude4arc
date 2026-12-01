@@ -81,8 +81,9 @@ export function pageRuntime() {
     let root = document;
     let element = root.elementFromPoint(x, y);
     for (let guard = 0; element && guard < 30; guard++) {
-      if (element.shadowRoot) {
-        const inner = element.shadowRoot.elementFromPoint(x, y);
+      const shadow = element.shadowRoot ?? window.__claude4arcEarly?.closedRoot?.(element);
+      if (shadow) {
+        const inner = shadow.elementFromPoint(x, y);
         if (inner && inner !== element) {
           element = inner;
           continue;
@@ -665,7 +666,11 @@ export function pageRuntime() {
   const node = (objectId) => {
     const value = objects.get(objectId);
     if (!value || typeof value.nodeType !== "number") throw new Error("Object id doesn't reference a Node");
-    return { nodeId: 0, backendNodeId: 0, nodeType: value.nodeType, nodeName: value.nodeName, localName: value.localName ?? "", nodeValue: value.nodeValue ?? "", shadowRoots: value.shadowRoot ? [{ shadowRootType: "open", nodeName: "#document-fragment" }] : [] };
+    const shadowRoots = [];
+    if (value.shadowRoot) shadowRoots.push({ shadowRootType: "open", nodeName: "#document-fragment", backendNodeId: remember(value.shadowRoot) });
+    const closed = window.__claude4arcEarly?.closedRoot?.(value);
+    if (closed) shadowRoots.push({ shadowRootType: "closed", nodeName: "#document-fragment", backendNodeId: remember(closed) });
+    return { nodeId: 0, backendNodeId: 0, nodeType: value.nodeType, nodeName: value.nodeName, localName: value.localName ?? "", nodeValue: value.nodeValue ?? "", shadowRoots };
   };
 
   const release = (objectId) => {
@@ -724,6 +729,14 @@ export function pageRuntime() {
     }
   }, true);
   const frameToken = () => token;
+  const frameIds = new WeakMap();
+  const focusedFrame = () => {
+    let element = document.activeElement;
+    while (element?.shadowRoot?.activeElement) element = element.shadowRoot.activeElement;
+    if (!element || (element.tagName !== "IFRAME" && element.tagName !== "FRAME") || sameOrigin(element)) return null;
+    if (!frameIds.has(element)) frameIds.set(element, remember(element));
+    return frameIds.get(element);
+  };
   const postToken = (objectId, value) => {
     const frame = objects.get(objectId);
     if (!frame?.contentWindow) return false;
@@ -736,5 +749,5 @@ export function pageRuntime() {
     Object.defineProperty(window, name, { value: (payload) => bindingCalls.push({ name, payload: String(payload) }), configurable: true, writable: true });
   };
 
-  return { frameToken, postToken, takeChooser, bindingCalls, bind, objects, remote, fail, mouse, key, insertText, paste, layout, chunks, files, properties, node, release, releaseGroup };
+  return { focusedFrame, frameToken, postToken, takeChooser, bindingCalls, bind, objects, remote, fail, mouse, key, insertText, paste, layout, chunks, files, properties, node, release, releaseGroup };
 }

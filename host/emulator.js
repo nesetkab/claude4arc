@@ -139,6 +139,24 @@ export function createEmulator({ callExtension, emit, log }) {
     return null;
   }
 
+  const focusCache = new Map();
+
+  async function keyFrame(tabId, frame) {
+    for (let depth = 0; depth < 4; depth++) {
+      const objectId = await page(tabId, "return runtime.focusedFrame();", frame).catch(() => null);
+      if (!objectId) return frame;
+      const key = `${tabId}:${frame}:${objectId}`;
+      let child = focusCache.get(key);
+      if (child === undefined) {
+        child = (await childFrame(tabId, frame, objectId))?.frameId ?? null;
+        focusCache.set(key, child);
+      }
+      if (child === null) return frame;
+      frame = child;
+    }
+    return frame;
+  }
+
   async function describeNode(tabId, params, frame) {
     if (!params.objectId) throw new Error("Search cannot describe nodes by id");
     const node = await page(tabId, `return runtime.node(${JSON.stringify(params.objectId)});`, frame);
@@ -304,6 +322,9 @@ export function createEmulator({ callExtension, emit, log }) {
         return {};
       case "DOM.describeNode":
         return describeNode(tabId, params, frame);
+      case "DOM.resolveNode":
+        if (typeof params.backendNodeId !== "string") throw new Error("Search cannot resolve nodes by number");
+        return { object: { type: "object", subtype: "node", objectId: params.backendNodeId } };
       case "DOM.setFileInputFiles":
         return setFiles(tabId, params, frame);
       case "Page.addScriptToEvaluateOnNewDocument": {
@@ -339,16 +360,18 @@ export function createEmulator({ callExtension, emit, log }) {
         if (chooser) event(tabId, "Page.fileChooserOpened", { frameId: frameId(tabId), mode: chooser.multiple ? "selectMultiple" : "selectSingle", backendNodeId: chooser.objectId });
         return {};
       }
-      case "Input.dispatchKeyEvent":
+      case "Input.dispatchKeyEvent": {
+        const focused = await keyFrame(tabId, frame);
         if (params.commands?.includes("paste")) {
           const text = await clipboardText();
-          await page(tabId, `runtime.paste(${JSON.stringify(text)}); return true;`, frame);
+          await page(tabId, `runtime.paste(${JSON.stringify(text)}); return true;`, focused);
           return {};
         }
-        await page(tabId, `runtime.key(${JSON.stringify(params)}); return true;`, frame);
+        await page(tabId, `runtime.key(${JSON.stringify(params)}); return true;`, focused);
         return {};
+      }
       case "Input.insertText":
-        await page(tabId, `runtime.insertText(${JSON.stringify(params.text ?? "")}); return true;`, frame);
+        await page(tabId, `runtime.insertText(${JSON.stringify(params.text ?? "")}); return true;`, await keyFrame(tabId, frame));
         return {};
       default:
         throw new Error(`${method} isn't supported in Search`);
@@ -376,6 +399,7 @@ export function createEmulator({ callExtension, emit, log }) {
       const tabId = message.tabId;
       if (message.event === "onCommitted") {
         tabs.get(tabId).sessions.clear();
+        for (const key of focusCache.keys()) if (key.startsWith(`${tabId}:`)) focusCache.delete(key);
         event(tabId, "Page.frameStartedLoading", { frameId: frameId(tabId) });
         event(tabId, "Page.frameNavigated", { frame: { id: frameId(tabId), url: details.url, loaderId: `claude4arc-loader-${nextLoader++}` }, type: "Navigation" });
         injectScripts(tabId);
