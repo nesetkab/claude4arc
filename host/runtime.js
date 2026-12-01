@@ -50,6 +50,8 @@ export function pageRuntime() {
     return { type: typeof value, subtype, className: describe(value), description: describe(value), objectId: remember(value, group) };
   };
 
+  const applied = new WeakSet();
+
   const catchUp = () => {
     if (document.visibilityState !== "hidden" || typeof document.getAnimations !== "function") return;
     try {
@@ -64,14 +66,22 @@ export function pageRuntime() {
     }
     const animations = new Set(roots.flatMap((root) => root.getAnimations?.() ?? []));
     for (const animation of animations) {
+      if (animation.playState === "finished" && !applied.has(animation)) {
+        applied.add(animation);
+        try {
+          animation.effect?.updateTiming?.({});
+        } catch {}
+      }
       if (animation.playState !== "running" || (animation.timeline && animation.timeline !== document.timeline)) continue;
       const end = animation.effect?.getComputedTiming?.().endTime;
       if (typeof end !== "number" || !Number.isFinite(end)) continue;
       try {
         animation.finish();
+        animation.effect?.updateTiming?.({});
       } catch {
         continue;
       }
+      applied.add(animation);
       finished(animation, end / 1000);
     }
   };

@@ -449,23 +449,40 @@ export function virtualViewport(width, height) {
     return roots;
   };
 
+  const tagOne = (element) => {
+    if (element === probe || !element.isConnected) return;
+    const position = getComputedStyle(element).position;
+    const fixed = position === "fixed" || (position === "absolute" && onRoot(element));
+    if (fixed !== element.hasAttribute("data-claude4arc-fixed")) {
+      if (fixed) element.setAttribute("data-claude4arc-fixed", "");
+      else element.removeAttribute("data-claude4arc-fixed");
+    }
+    if (fixed && element.style.length && element.getAttribute("data-claude4arc-inline") !== element.style.cssText) {
+      for (const [name, value, priority] of pinned(element.style)) element.style.setProperty(name, value, priority);
+      element.setAttribute("data-claude4arc-inline", element.style.cssText);
+    }
+  };
+
+  const subtree = (element) => {
+    const list = [element];
+    for (let index = 0; index < list.length; index++) {
+      const node = list[index];
+      const shadow = node.shadowRoot ?? window.__claude4arcEarly?.closedRoot?.(node);
+      if (shadow) {
+        watch(shadow);
+        for (const sheet of [...(shadow.styleSheets ?? []), ...(shadow.adoptedStyleSheets ?? [])]) fixSheet(sheet);
+        list.push(...shadow.children);
+      }
+      list.push(...node.children);
+    }
+    return list;
+  };
+
   let tagged = 0;
   const tagFixed = () => {
-    if (Date.now() - tagged < 250) return;
+    if (Date.now() - tagged < 1500) return;
     tagged = Date.now();
-    for (const element of shadowRoots().flatMap((root) => [...root.querySelectorAll(root === document ? "body *" : "*")])) {
-      if (element === probe) continue;
-      const position = getComputedStyle(element).position;
-      const fixed = position === "fixed" || (position === "absolute" && onRoot(element));
-      if (fixed !== element.hasAttribute("data-claude4arc-fixed")) {
-        if (fixed) element.setAttribute("data-claude4arc-fixed", "");
-        else element.removeAttribute("data-claude4arc-fixed");
-      }
-      if (fixed && element.style.length && element.getAttribute("data-claude4arc-inline") !== element.style.cssText) {
-        for (const [name, value, priority] of pinned(element.style)) element.style.setProperty(name, value, priority);
-        element.setAttribute("data-claude4arc-inline", element.style.cssText);
-      }
-    }
+    for (const root of shadowRoots()) for (const element of root.querySelectorAll(root === document ? "body *" : "*")) tagOne(element);
   };
 
   const fixSheet = (sheet) => {
@@ -507,9 +524,31 @@ export function virtualViewport(width, height) {
       fixAll();
     }, 50);
   };
+  const changed = new Map();
+  let settling = false;
+  const settle = () => {
+    if (settling) return;
+    settling = true;
+    setTimeout(() => {
+      settling = false;
+      for (const sheet of document.styleSheets) fixSheet(sheet);
+      const batch = [...changed];
+      changed.clear();
+      for (const [element, deep] of batch) for (const node of deep ? subtree(element) : [element]) tagOne(node);
+    }, 50);
+  };
   const observer = new MutationObserver((records) => {
-    if (records.every((record) => record.type === "attributes" && record.attributeName?.startsWith("data-claude4arc"))) return;
-    queue();
+    for (const record of records) {
+      if (record.type === "attributes") {
+        if (record.attributeName?.startsWith("data-claude4arc") || record.target.nodeType !== 1) continue;
+        const deep = record.attributeName !== "style";
+        changed.set(record.target, changed.get(record.target) || deep);
+      } else {
+        for (const node of record.addedNodes) if (node.nodeType === 1) changed.set(node, true);
+        if (record.target.nodeType === 1 && /^(STYLE|LINK)$/.test(record.target.tagName)) changed.set(record.target, false);
+      }
+    }
+    if (changed.size) settle();
   });
   const watched = new WeakSet();
   watch = (root) => {
