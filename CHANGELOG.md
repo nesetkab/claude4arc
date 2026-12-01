@@ -23,6 +23,17 @@
 
 - A step that gave up on a frozen page now exits right away instead of about
   30 s later.
+- `type` waits briefly for a text field to take focus, so `press / -- type …`
+  lands in search boxes that open a moment after the key.
+- The extension reconnects to the native host after the host restarts.
+- Search: page listeners in Claude's background tabs see its input as
+  trusted, including inside same-site frames.
+- Search: multi-line `eval` works, also on sites whose security policy blocks
+  `eval`.
+- Search: fade-in menus and dialogs appear in snapshots and screenshots, and
+  hidden-tab screenshots keep same-site images that need your login.
+- Search: a page that fails to load gives a clear error, and pop-ups Claude
+  opens from your tabs remember which tab opened them.
 - `close p1` closes p1. It used to ignore the label and close the current
   page. On a tab you adopted, `close` releases it instead of closing it.
 - `finish` leaves open a Claude tab you are looking at.

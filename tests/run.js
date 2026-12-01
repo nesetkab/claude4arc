@@ -574,6 +574,7 @@ await p.mouse.click(r.x + 60, r.y + 60);`);
   {
     name: "popup-opener-relay",
     fixture: "oauth-opener.html",
+    cleanup: true,
     async run(s) {
       const out = await s.cmd("click", "#login", "--", "wait", "css=#result:not(:empty)", "8000");
       expect(out.includes("popup"), `output ${show(out)}`);

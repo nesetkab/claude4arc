@@ -151,13 +151,19 @@ Brave, and Edge use the same extension APIs, but have not been tested yet.
 Search (by Office Commun) runs on WebKit and does not give
 extensions the debugger, so claude4arc drives it differently:
 
-- Clicks and keys are synthetic events, so sites that check
+- Clicks and keys are synthetic events. In Claude's background tabs the page's
+  own listeners see them as trusted; in a tab on screen, sites that check
   `event.isTrusted` ignore them.
 - Background tabs have no size in Search. claude4arc gives each Claude tab a
   1440×960 stand-in window: it rewrites the page's screen-size CSS, pinned
   elements, hover styles, lazy loading, and scrolling to match.
+- Search pauses CSS animations in background tabs, so claude4arc finishes
+  them before each step; menus and dialogs that fade in show up right away.
 - A screenshot of a hidden tab is a copy of the page rendered in an invisible
-  WebKit view, without your cookies, so private images can be missing.
+  WebKit view. Same-site images already on the page are copied in; other
+  images load without your cookies.
+- A page that fails to load (site down, bad address) reports that on `goto`
+  instead of timing out.
 - Search gives the unpacked extension its own id. Run
   `claude4arc install --extension-id <id>` with the id Search shows.
 - Search cannot stop a frozen script, so `reload` waits for it to finish.
