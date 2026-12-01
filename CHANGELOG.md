@@ -38,6 +38,10 @@
   clicks on web components are no longer reported as covered by their own
   parts.
 - Search: buttons pinned to a page corner are clickable.
+- Search: menus that fade in and hold their final state (Reddit's sort menu)
+  open fully, and items in them are clickable.
+- Search: a busy page gets 5 s to answer before it counts as frozen.
+- Search: tabs that were open before claude4arc updated keep working.
 - Search: hidden-tab screenshots keep CSS-variable fonts and borders, inline
   SVG icons, and custom elements that pages hide until they load.
 - Search: `reload` on a frozen page takes about 3 s instead of 30 s.

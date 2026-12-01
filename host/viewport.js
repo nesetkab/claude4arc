@@ -146,7 +146,7 @@ export function virtualViewport(width, height) {
   const stackOf = (element) => {
     let z = 0;
     let fixed = false;
-    for (let node = element; node && node.nodeType === 1; node = node.parentElement ?? node.getRootNode?.().host) {
+    for (let node = element; node && node.nodeType === 1; node = node.assignedSlot ?? node.parentElement ?? node.getRootNode?.().host) {
       const style = getComputedStyle(node);
       if (style.position === "fixed" || style.position === "sticky") fixed = true;
       if (style.position !== "static" && style.zIndex !== "auto") z = Math.max(z, Number(style.zIndex) || 0);

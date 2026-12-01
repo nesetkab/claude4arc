@@ -2,13 +2,14 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { pageRuntime } from "./runtime.js";
 import { virtualViewport } from "./viewport.js";
 import { serializePage, renderMirror } from "./mirror.js";
 
 const run = promisify(execFile);
-const RUNTIME_KEY = "__claude4arcRuntime";
+const RUNTIME_KEY = `__claude4arcRuntime:${createHash("sha1").update(String(pageRuntime)).digest("hex").slice(0, 10)}`;
 const RUNTIME = `(globalThis[${JSON.stringify(RUNTIME_KEY)}] ?? (Object.defineProperty(globalThis, ${JSON.stringify(RUNTIME_KEY)}, { value: (${pageRuntime})(), configurable: true }), globalThis[${JSON.stringify(RUNTIME_KEY)}]))`;
 const CHUNK = 512 * 1024;
 const NAVIGATE_WAIT_MS = 15_000;

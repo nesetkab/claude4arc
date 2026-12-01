@@ -50,8 +50,6 @@ export function pageRuntime() {
     return { type: typeof value, subtype, className: describe(value), description: describe(value), objectId: remember(value, group) };
   };
 
-  const applied = new WeakSet();
-
   const catchUp = () => {
     if (document.visibilityState !== "hidden" || typeof document.getAnimations !== "function") return;
     try {
@@ -66,10 +64,9 @@ export function pageRuntime() {
     }
     const animations = new Set(roots.flatMap((root) => root.getAnimations?.() ?? []));
     for (const animation of animations) {
-      if (animation.playState === "finished" && !applied.has(animation)) {
-        applied.add(animation);
+      if (animation.playState === "finished" && /forwards|both/.test(animation.effect?.getTiming?.().fill ?? "")) {
         try {
-          animation.effect?.updateTiming?.({});
+          animation.effect.updateTiming({});
         } catch {}
       }
       if (animation.playState !== "running" || (animation.timeline && animation.timeline !== document.timeline)) continue;
@@ -81,7 +78,6 @@ export function pageRuntime() {
       } catch {
         continue;
       }
-      applied.add(animation);
       finished(animation, end / 1000);
     }
   };
