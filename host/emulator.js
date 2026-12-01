@@ -31,6 +31,7 @@ const NOOP = new Set([
 const wrap = (body) => `async () => {
   const runtime = ${RUNTIME};
   try {
+    runtime.catchUp();
 ${body}
   } catch (error) {
     return { claude4arc: true, ...runtime.fail(error) };
@@ -45,6 +46,53 @@ const evaluation = (expression, byValue, group) =>
 const statements = (expression, byValue, group) =>
   wrap(`    const value = await (0, eval)(${JSON.stringify(expression)});
     return { claude4arc: true, result: runtime.remote(value, ${byValue}, ${JSON.stringify(group ?? null)}) };`);
+
+const block = (head, tail, byValue, group) =>
+  wrap(`    const value = await (async () => {
+${head}
+${tail === null ? "" : `return (${tail}\n);`}
+    })();
+    return { claude4arc: true, result: runtime.remote(value, ${byValue}, ${JSON.stringify(group ?? null)}) };`);
+
+const skipQuoted = (code, start, quote) => {
+  for (let index = start + 1; index < code.length; index++) {
+    if (code[index] === "\\") index++;
+    else if (code[index] === quote) return index;
+    else if (quote === "/" && code[index] === "[") {
+      while (index < code.length && code[index] !== "]") index += code[index] === "\\" ? 2 : 1;
+    }
+  }
+  return code.length;
+};
+
+const statementCuts = (code) => {
+  const cuts = [];
+  let depth = 0;
+  let significant = "";
+  for (let index = 0; index < code.length; index++) {
+    const char = code[index];
+    if (char === "/" && code[index + 1] === "/") {
+      const end = code.indexOf("\n", index);
+      index = end < 0 ? code.length : end - 1;
+      continue;
+    }
+    if (char === "/" && code[index + 1] === "*") {
+      const end = code.indexOf("*/", index + 2);
+      index = end < 0 ? code.length : end + 1;
+      continue;
+    }
+    if (char === '"' || char === "'" || char === "`" || (char === "/" && (!significant || "(,=:[!&|?{};+-*%<>~^".includes(significant)))) {
+      index = skipQuoted(code, index, char);
+      significant = char;
+      continue;
+    }
+    if ("([{".includes(char)) depth++;
+    if (")]}".includes(char)) depth--;
+    if (depth === 0 && (char === ";" || char === "\n" || char === "}")) cuts.push(index + 1);
+    if (!/\s/.test(char)) significant = char;
+  }
+  return cuts.filter((cut) => code.slice(cut).trim()).reverse().slice(0, 3);
+};
 
 const call = (body) => wrap(`    return { claude4arc: true, result: await (async () => { ${body} })() };`);
 
@@ -91,13 +139,33 @@ export function createEmulator({ callExtension, emit, log }) {
 
   async function evaluate(tabId, params, frame) {
     const byValue = Boolean(params.returnByValue);
-    let reply;
-    try {
-      reply = await runSource(tabId, evaluation(params.expression, byValue, params.objectGroup), frame);
-    } catch (error) {
-      if (!/SyntaxError|Unexpected|parse/i.test(error.message)) throw error;
-      reply = await runSource(tabId, statements(params.expression, byValue, params.objectGroup), frame);
+    const code = params.expression;
+    const group = params.objectGroup;
+    const attempts = [
+      evaluation(code, byValue, group),
+      statements(code, byValue, group),
+      ...statementCuts(code).map((cut) => block(code.slice(0, cut), code.slice(cut).trim().replace(/;$/, ""), byValue, group)),
+      block(code, null, byValue, group),
+    ];
+    const unparsed = (message) => /SyntaxError|Unexpected|parse|EvalError|unsafe-eval/i.test(message);
+    let reply = null;
+    let syntax = null;
+    for (const source of attempts) {
+      try {
+        reply = await runSource(tabId, source, frame);
+      } catch (error) {
+        if (!unparsed(error.message)) throw error;
+        if (/SyntaxError/.test(error.message)) syntax ??= error;
+        continue;
+      }
+      const description = reply.exceptionDetails?.exception?.description ?? "";
+      if (source === attempts[1] && /EvalError|unsafe-eval/.test(description)) {
+        reply = null;
+        continue;
+      }
+      break;
     }
+    if (!reply) throw syntax ?? new Error("SyntaxError: the code does not parse (this site blocks eval, so the exact error is not available)");
     if (reply.exceptionDetails) return { result: { type: "object", subtype: "error" }, exceptionDetails: reply.exceptionDetails };
     return { result: reply.result };
   }

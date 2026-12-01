@@ -50,6 +50,18 @@ export function pageRuntime() {
     return { type: typeof value, subtype, className: describe(value), description: describe(value), objectId: remember(value, group) };
   };
 
+  const catchUp = () => {
+    if (document.visibilityState !== "hidden" || typeof document.getAnimations !== "function") return;
+    for (const animation of document.getAnimations()) {
+      if (animation.playState !== "running" || (animation.timeline && animation.timeline !== document.timeline)) continue;
+      const end = animation.effect?.getComputedTiming?.().endTime;
+      if (typeof end !== "number" || !Number.isFinite(end)) continue;
+      try {
+        animation.finish();
+      } catch {}
+    }
+  };
+
   const fail = (error) => {
     const description = error instanceof Error ? `${error.name}: ${error.message}` : `Uncaught ${String(error)}`;
     return { exceptionDetails: { text: "Uncaught", exception: { type: "object", description, value: error instanceof Error ? undefined : plain(error) } } };
@@ -761,5 +773,5 @@ export function pageRuntime() {
     Object.defineProperty(window, name, { value: (payload) => bindingCalls.push({ name, payload: String(payload) }), configurable: true, writable: true });
   };
 
-  return { focusedFrame, frameToken, postToken, takeChooser, bindingCalls, bind, objects, remote, fail, mouse, key, insertText, paste, layout, chunks, files, properties, node, release, releaseGroup };
+  return { catchUp, focusedFrame, frameToken, postToken, takeChooser, bindingCalls, bind, objects, remote, fail, mouse, key, insertText, paste, layout, chunks, files, properties, node, release, releaseGroup };
 }

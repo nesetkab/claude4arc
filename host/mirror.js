@@ -148,6 +148,9 @@ export function serializePage() {
   const styles = document.createElement("template");
   styles.innerHTML = styleTags([...document.styleSheets, ...(document.adoptedStyleSheets ?? [])]);
   head.append(styles.content);
+  const still = document.createElement("style");
+  still.textContent = "*, *::before, *::after { animation-duration: 0s !important; animation-delay: 0s !important; transition-duration: 0s !important; transition-delay: 0s !important; }";
+  head.append(still);
   const restore = document.createElement("script");
   restore.textContent = "for (const element of document.querySelectorAll('[data-claude4arc-scroll]')) { const [x, y] = element.getAttribute('data-claude4arc-scroll').split(',').map(Number); element.scrollLeft = x; element.scrollTop = y; }";
   clone.querySelector("body")?.append(restore);
