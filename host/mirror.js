@@ -8,7 +8,8 @@ const run = promisify(execFile);
 
 export function serializePage() {
   const absolute = (text, base) =>
-    text.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/g, (whole, quote, url) => {
+    text.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^'")\s]+))\s*\)/g, (whole, double, single, bare) => {
+      const url = double ?? single ?? bare;
       if (/^(data|blob|about|#)/i.test(url)) return whole;
       try {
         return `url("${new URL(url, base).href}")`;
@@ -135,6 +136,7 @@ export function serializePage() {
         target.prepend(template);
       }
       copyState(original, target);
+      target.removeAttribute("data-claude4arc-fixed");
     });
     for (const node of drop) node.remove();
     return copy;

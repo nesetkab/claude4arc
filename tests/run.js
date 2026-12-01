@@ -1306,6 +1306,15 @@ try {
     },
   },
   {
+    name: "corner-absolute-click",
+    fixture: "corner-button.html",
+    async run(s) {
+      await s.cmd("click", "#cart", "--", "click", "#help");
+      const result = await s.result();
+      expect(result?.cart === 1 && result.help === 1, `result ${show(result)}`);
+    },
+  },
+  {
     name: "eval-statements",
     fixture: "index.html",
     async run(s) {

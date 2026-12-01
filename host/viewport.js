@@ -420,13 +420,23 @@ export function virtualViewport(width, height) {
     }
   };
 
+  const onRoot = (element) => {
+    if (element.offsetParent !== document.body) return false;
+    for (let node = element.parentElement; node && node !== document.documentElement; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (style.position !== "static" || style.transform !== "none" || style.filter !== "none" || style.perspective !== "none" || /paint|layout|strict|content/.test(style.contain)) return false;
+    }
+    return true;
+  };
+
   let tagged = 0;
   const tagFixed = () => {
     if (Date.now() - tagged < 250) return;
     tagged = Date.now();
     for (const element of document.querySelectorAll("body *")) {
       if (element === probe) continue;
-      const fixed = getComputedStyle(element).position === "fixed";
+      const position = getComputedStyle(element).position;
+      const fixed = position === "fixed" || (position === "absolute" && onRoot(element));
       if (fixed !== element.hasAttribute("data-claude4arc-fixed")) {
         if (fixed) element.setAttribute("data-claude4arc-fixed", "");
         else element.removeAttribute("data-claude4arc-fixed");
